@@ -7,7 +7,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams, PointStruct
 from sentence_transformers import SentenceTransformer
 import numpy as np
-from typing import List, Tuple
+from typing import Any, List, Tuple
 import time
 from src.config import CLOUD_TIMEOUT_SECONDS
 from src.config import *
@@ -90,15 +90,25 @@ class QdrantCloudClient:
         start_time = time.time()
         
         try:
-            results = self.client.search(
-                collection_name=self.collection_name,
-                query_vector=query_vector.tolist(),
-                limit=k
-            )
+            if hasattr(self.client, "query_points"):
+                response = self.client.query_points(
+                    collection_name=self.collection_name,
+                    query=query_vector.tolist(),
+                    limit=k,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                results = response.points
+            else:
+                results = self.client.search(
+                    collection_name=self.collection_name,
+                    query_vector=query_vector.tolist(),
+                    limit=k
+                )
             
             latency_ms = (time.time() - start_time) * 1000
             
-            ids = [str(result.id) for result in results]
+            ids = [result.id for result in results]
             scores = [result.score for result in results]
             
             return ids, scores, latency_ms
@@ -107,7 +117,7 @@ class QdrantCloudClient:
             print(f"[QDRANT] Search error: {e}")
             return [], [], 0.0
     
-    def get_vectors_by_ids(self, ids: List[str]) -> List[np.ndarray]:
+    def get_vectors_by_ids(self, ids: List[Any]) -> List[np.ndarray]:
         """
         Get vectors by IDs (batch operation).
         
@@ -121,9 +131,13 @@ class QdrantCloudClient:
         """
         try:
             # ✅ BATCH RETRIEVE (single API call)
+            normalized_ids = [
+                int(point_id) if isinstance(point_id, str) and point_id.isdigit() else point_id
+                for point_id in ids
+            ]
             records = self.client.retrieve(
                 collection_name=self.collection_name,
-                ids=ids,
+                ids=normalized_ids,
                 with_vectors=True
             )
             
@@ -147,7 +161,7 @@ class QdrantCloudClient:
             return {
                 "points_count": info.points_count,
                 "status": info.status,
-                "vectors_count": info.vectors_count
+                "vectors_count": getattr(info, "vectors_count", None) or info.points_count
             }
         except Exception as e:
             return {"error": str(e)}

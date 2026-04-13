@@ -25,7 +25,7 @@ QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "pubmed_qa_full")
 PERMANENT_DIR = Path(os.getenv("PERMANENT_DIR", "./data/permanent"))
-TIER1_SIZE = 10_000
+TIER1_SIZE = int(os.getenv("TIER1_SIZE", "300"))
 
 
 def main():
@@ -43,9 +43,10 @@ def main():
     client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
     
     info = client.get_collection(QDRANT_COLLECTION)
-    print(f"✅ Cloud has {info.vectors_count:,} vectors")
-    
-    if info.vectors_count == 0:
+    points_count = getattr(info, "vectors_count", None) or getattr(info, "points_count", 0)
+    print(f"? Cloud has {points_count:,} vectors")
+
+    if points_count == 0:
         print("❌ Cloud is empty! Run seed_cloud.py first.")
         return
     
@@ -75,9 +76,12 @@ def main():
                     break
                 
                 vectors.append(np.array(point.vector, dtype='float32'))
-                metadata[f"pubmed_{len(vectors)-1}"] = {
+                permanent_id = str(point.id)
+                payload = point.payload or {}
+                preview = str(payload.get('question') or payload.get('text_preview') or payload.get('title') or '')[:100]
+                metadata[permanent_id] = {
                     'cloud_id': point.id,
-                    'question': point.payload.get('question', '')[:100],
+                    'preview': preview,
                     'local_idx': len(vectors) - 1,
                     'partition_file': str(PERMANENT_DIR / "partition_0.index")
                 }

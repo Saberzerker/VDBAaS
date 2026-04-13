@@ -12,6 +12,7 @@ Handles:
 from pathlib import Path
 from typing import Tuple, List
 import numpy as np
+import os
 from datasets import load_dataset
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
@@ -62,7 +63,7 @@ class DataLoader:
             benchmark_config.DATASET_NAME,
             benchmark_config.DATASET_SUBSET,
             split="train",
-            cache_dir=str(benchmark_config.DATA_DIR / "cache")
+            cache_dir=os.getenv("HF_DATASETS_CACHE", str(benchmark_config.DATA_DIR / "cache"))
         )
         
         print(f"[DATA] ✅ Loaded {len(self.dataset):,} documents")

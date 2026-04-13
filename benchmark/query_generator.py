@@ -9,6 +9,7 @@ Generates three types of queries:
 3. Out-of-distribution: Novel medical questions
 """
 
+import json
 from pathlib import Path
 from typing import List, Tuple, Optional
 import numpy as np
@@ -72,6 +73,40 @@ class QueryGenerator:
             "migraine", "epilepsy", "dementia", "tuberculosis", "HIV", "hepatitis",
         ]
     
+    def load_manifest_queries(
+        self,
+        file_path: str,
+        limit: Optional[int] = None
+    ) -> Tuple[List[str], List[str], np.ndarray, List[str], List[List[str]]]:
+        """Load labeled queries from a JSONL manifest."""
+        print(f"[QUERIES] Loading manifest from {file_path}...")
+
+        query_ids = []
+        query_texts = []
+        query_types = []
+        expected_ids = []
+
+        with open(file_path, "r", encoding="utf-8") as f:
+            for line_number, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                payload = record.get("payload") or record.get("text")
+                if payload is None:
+                    raise ValueError(f"Manifest line {line_number} is missing payload/text.")
+                query_ids.append(str(record.get("query_id", f"manifest_{line_number}")))
+                query_texts.append(str(payload))
+                query_types.append(str(record.get("query_type", "manifest")))
+                expected_ids.append([str(item_id) for item_id in record.get("expected_ids", [])])
+                if limit and len(query_ids) >= limit:
+                    break
+
+        query_embeddings = self.data_loader.generate_embeddings(query_texts)
+
+        print(f"[QUERIES] Loaded {len(query_ids)} labeled manifest queries")
+        return query_ids, query_texts, query_embeddings, query_types, expected_ids
+
     def load_custom_queries(
         self,
         file_path: str,
@@ -126,7 +161,7 @@ class QueryGenerator:
         # Sample indices (skip TIER 1)
         indices = self.data_loader.get_sample_indices(
             count,
-            skip_first=benchmark_config.TIER1_SIZE
+            skip_first=min(benchmark_config.TIER1_SIZE, max(len(dataset) - count, 0))
         )
         
         # Extract questions
@@ -217,7 +252,7 @@ class QueryGenerator:
         
         indices = self.data_loader.get_sample_indices(
             count,
-            skip_first=benchmark_config.TIER1_SIZE
+            skip_first=min(benchmark_config.TIER1_SIZE, max(len(dataset) - count, 0))
         )
         
         query_texts = [dataset[i]['question'] for i in indices]
@@ -233,7 +268,7 @@ class QueryGenerator:
         
         indices = self.data_loader.get_sample_indices(
             count,
-            skip_first=benchmark_config.TIER1_SIZE,
+            skip_first=min(benchmark_config.TIER1_SIZE, max(len(dataset) - count, 0)),
             seed=43  # Different seed
         )
         

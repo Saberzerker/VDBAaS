@@ -59,10 +59,10 @@ class BenchmarkConfig:
     # ═══════════════════════════════════════════════════════════
     
     # TIER 1: Permanent (read-only baseline)
-    TIER1_SIZE = 10_000                    # 10k vectors (~32 MB)
+    TIER1_SIZE = 300                       # Align benchmark with main runtime Tier 1 capacity
     
     # TIER 2: Dynamic (learning space)
-    TIER2_CAPACITY = 50_000                # 50k capacity (~188 MB with quantization)
+    TIER2_CAPACITY = 700                   # Align benchmark with main runtime dynamic capacity
     
     # TIER 3: Cloud (full dataset)
     # ~211,000 vectors (~850 MB on Qdrant)

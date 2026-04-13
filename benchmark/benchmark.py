@@ -42,6 +42,7 @@ from benchmark.benchmark_config import config as benchmark_config, validate_conf
 from benchmark.data_loader import DataLoader
 from benchmark.query_generator import QueryGenerator
 from benchmark.visualizer import BenchmarkVisualizer
+from benchmark.eval_metrics import compute_ranking_metrics, summarize_query_metrics
 
 
 class HybridVDBBenchmark:
@@ -52,7 +53,9 @@ class HybridVDBBenchmark:
     def __init__(
         self,
         test_mode: str = "full",
-        custom_queries_file: Optional[str] = None
+        custom_queries_file: Optional[str] = None,
+        manifest_file: Optional[str] = None,
+        top_k: int = 5
     ):
         """
         Initialize benchmark.
@@ -63,13 +66,18 @@ class HybridVDBBenchmark:
         """
         self.test_mode = test_mode
         self.custom_queries_file = custom_queries_file
+        self.manifest_file = manifest_file
+        self.top_k = top_k
         
         # Validate configuration
         if not validate_config():
             raise ValueError("Invalid configuration. Check your .env file.")
         
         # Determine query count
-        if test_mode == "quick":
+        if manifest_file:
+            with open(manifest_file, "r", encoding="utf-8") as handle:
+                self.num_queries = sum(1 for line in handle if line.strip())
+        elif test_mode == "quick":
             self.num_queries = benchmark_config.QUICK_TEST_SIZE
         else:
             self.num_queries = benchmark_config.FULL_TEST_SIZE
@@ -95,6 +103,8 @@ class HybridVDBBenchmark:
                 'num_queries': self.num_queries,
                 'tier1_size': benchmark_config.TIER1_SIZE,
                 'tier2_capacity': benchmark_config.TIER2_CAPACITY,
+                'top_k': self.top_k,
+                'manifest_file': self.manifest_file,
                 'timestamp': time.time(),
             },
             'per_query': [],
@@ -112,7 +122,7 @@ class HybridVDBBenchmark:
         print(f"\nStorage Configuration:")
         print(f"  TIER 1 (Perm):  {benchmark_config.TIER1_SIZE:,} docs")
         print(f"  TIER 2 (Dyn):   {benchmark_config.TIER2_CAPACITY:,} capacity")
-        print(f"  TIER 3 (Cloud): ~211,000 docs")
+        print(f"  TIER 3 (Cloud): configured Qdrant collection")
         
         if self.test_mode == "full":
             in_count = int(self.num_queries * benchmark_config.IN_DATASET_RATIO)
@@ -143,9 +153,14 @@ class HybridVDBBenchmark:
         
         # Initialize components
         self.local_vdb = LocalVDB(config)
-        self.cloud_vdb = QdrantCloudClient(config)
-        self.semantic_cache = SemanticClusterCache(config)
-        self.anchor_system = AnchorSystem(config)
+        self.cloud_vdb = QdrantCloudClient(
+            url=config.CLOUD_URL,
+            api_key=config.CLOUD_API_KEY,
+            collection_name=config.CLOUD_COLLECTION_NAME,
+            dimension=config.VECTOR_DIMENSION,
+        )
+        self.semantic_cache = SemanticClusterCache()
+        self.anchor_system = AnchorSystem()
         self.metrics = MetricsTracker()
         
         # Create router
@@ -159,14 +174,21 @@ class HybridVDBBenchmark:
         
         print("[VDB] ✅ System initialized")
     
-    def get_queries(self) -> Tuple[List[str], List[str], np.ndarray, Optional[List[str]]]:
+    def get_queries(self) -> Tuple[List[str], List[str], np.ndarray, Optional[List[str]], Optional[List[List[str]]]]:
         """
         Get queries based on test mode.
         
         Returns:
             (query_ids, query_texts, query_embeddings, query_types)
         """
-        if self.test_mode == "quick" and self.custom_queries_file:
+        if self.manifest_file:
+            print(f"\n[QUERIES] Loading labeled workload from {self.manifest_file}...")
+            query_ids, query_texts, query_embeddings, query_types, expected_ids = self.query_generator.load_manifest_queries(
+                self.manifest_file,
+                limit=self.num_queries
+            )
+
+        elif self.test_mode == "quick" and self.custom_queries_file:
             # Load from file
             print(f"\n[QUERIES] Loading from {self.custom_queries_file}...")
             query_ids, query_texts, query_embeddings = \
@@ -175,6 +197,7 @@ class HybridVDBBenchmark:
                     limit=self.num_queries
                 )
             query_types = None
+            expected_ids = None
             
         elif self.test_mode == "quick":
             # Sample from dataset
@@ -182,6 +205,7 @@ class HybridVDBBenchmark:
             query_ids, query_texts, query_embeddings = \
                 self.query_generator.generate_quick_queries(self.num_queries)
             query_types = None
+            expected_ids = None
             
         else:
             # Full test with realistic distribution
@@ -193,15 +217,17 @@ class HybridVDBBenchmark:
                     edge_case_ratio=benchmark_config.EDGE_CASE_RATIO,
                     ood_ratio=benchmark_config.OOD_RATIO
                 )
+            expected_ids = None
         
-        return query_ids, query_texts, query_embeddings, query_types
+        return query_ids, query_texts, query_embeddings, query_types, expected_ids
     
     def run_benchmark(
         self,
         query_ids: List[str],
         query_texts: List[str],
         query_embeddings: np.ndarray,
-        query_types: Optional[List[str]] = None
+        query_types: Optional[List[str]] = None,
+        expected_ids: Optional[List[List[str]]] = None
     ):
         """Execute benchmark queries."""
         print("\n" + "="*70)
@@ -222,11 +248,11 @@ class HybridVDBBenchmark:
                 query_vector=qvec,
                 query_id=qid,
                 query_text=qtext,
-                k=5
+                k=self.top_k
             )
             
             # Record result
-            self.results['per_query'].append({
+            row = {
                 'query_num': i + 1,
                 'query_id': qid,
                 'query_type': qtype,
@@ -235,7 +261,13 @@ class HybridVDBBenchmark:
                 'source': result['source'],
                 'confidence': result.get('confidence', 0),
                 'timestamp': time.time() - start_time,
-            })
+            }
+            if expected_ids is not None:
+                row['expected_ids_count'] = len(expected_ids[i])
+                ranking = compute_ranking_metrics(result.get('ids', []), expected_ids[i], k=self.top_k)
+                if ranking:
+                    row.update(ranking)
+            self.results['per_query'].append(row)
             
             # Take snapshots
             if (i + 1) % snapshot_interval == 0:
@@ -271,6 +303,8 @@ class HybridVDBBenchmark:
         print("="*70)
         
         metrics = self.metrics.get_summary()
+        metrics.update(summarize_query_metrics(self.results["per_query"]))
+        self.results["summary"] = metrics
         
         # Overall performance
         print("\n📊 OVERALL PERFORMANCE:")
@@ -288,6 +322,14 @@ class HybridVDBBenchmark:
         print(f"TIER 3 (Cloud):       {metrics['tier3_hit_rate']:.1f}%")
         print(f"Local Total (T1+T2):  {metrics['local_hit_rate']:.1f}%")
         
+        if metrics.get("labeled_queries", 0):
+            print("\nRETRIEVAL QUALITY:")
+            print(f"Labeled queries:      {int(metrics['labeled_queries'])}")
+            print(f"Recall@{self.top_k}:           {metrics.get('mean_recall_at_k', 0.0):.3f}")
+            print(f"MRR@{self.top_k}:              {metrics.get('mean_mrr_at_k', 0.0):.3f}")
+            print(f"nDCG@{self.top_k}:             {metrics.get('mean_ndcg_at_k', 0.0):.3f}")
+            print(f"Success@1:            {metrics.get('mean_success_at_1', 0.0):.3f}")
+
         # Learning progression
         if len(self.results['anchor_snapshots']) > 0:
             final_anchors = self.results['anchor_snapshots'][-1]
@@ -310,7 +352,7 @@ class HybridVDBBenchmark:
         
         # Speedup
         cloud_latency = 200
-        speedup = cloud_latency / metrics['avg_latency']
+        speedup = (cloud_latency / metrics['avg_latency']) if metrics['avg_latency'] else 0.0
         
         print("\n🚀 SPEEDUP:")
         print(f"Cloud-only baseline:  {cloud_latency}ms")
@@ -322,6 +364,9 @@ class HybridVDBBenchmark:
     def save_results(self):
         """Save results to files."""
         output_dir = benchmark_config.RESULTS_DIR / self.test_mode
+        if self.manifest_file:
+            workload_name = Path(self.manifest_file).resolve().parent.name
+            output_dir = benchmark_config.RESULTS_DIR / workload_name / self.test_mode
         output_dir.mkdir(parents=True, exist_ok=True)
         
         print(f"\n[SAVE] Saving results to {output_dir}...")
@@ -347,10 +392,10 @@ class HybridVDBBenchmark:
             self.initialize_vdb_system()
             
             # Get queries
-            query_ids, query_texts, query_embeddings, query_types = self.get_queries()
+            query_ids, query_texts, query_embeddings, query_types, expected_ids = self.get_queries()
             
             # Run benchmark
-            self.run_benchmark(query_ids, query_texts, query_embeddings, query_types)
+            self.run_benchmark(query_ids, query_texts, query_embeddings, query_types, expected_ids)
             
             # Analyze
             self.analyze_results()
@@ -407,13 +452,28 @@ Examples:
         type=str,
         help='Path to custom queries file (for quick mode)'
     )
+
+    parser.add_argument(
+        '--manifest-file',
+        type=str,
+        help='Path to a JSONL manifest with payload and expected_ids'
+    )
+
+    parser.add_argument(
+        '--top-k',
+        type=int,
+        default=5,
+        help='Top-k results to request and evaluate'
+    )
     
     args = parser.parse_args()
     
     # Run benchmark
     benchmark = HybridVDBBenchmark(
         test_mode=args.mode,
-        custom_queries_file=args.queries_file
+        custom_queries_file=args.queries_file,
+        manifest_file=args.manifest_file,
+        top_k=args.top_k
     )
     benchmark.run()
 

@@ -129,6 +129,7 @@ class HybridRouter:
         # STEP 1: Check Anchor Prediction Match
         # ═══════════════════════════════════════════════════════════
 
+        had_active_predictions = bool(self.anchor_system.active_predictions)
         prediction_match = self.anchor_system.check_prediction_match(
             query_vector, query_id
         )
@@ -137,6 +138,8 @@ class HybridRouter:
             pred_id, source_anchor_id, similarity = prediction_match
             # 🎯 REINFORCE
             self.anchor_system.strengthen_anchor(source_anchor_id, reward=1.0)
+            if self.metrics:
+                self.metrics.log_prediction_hit()
             result["prediction_hit"] = True
             result["source_anchor_id"] = source_anchor_id
             result["prediction_similarity"] = similarity
@@ -145,6 +148,8 @@ class HybridRouter:
                 f"(sim={similarity:.3f})"
             )
         else:
+            if had_active_predictions and self.metrics:
+                self.metrics.log_prediction_miss()
             result["prediction_hit"] = False
 
         # ═══════════════════════════════════════════════════════════
@@ -468,6 +473,12 @@ class HybridRouter:
                 total_predictions = fetched + skipped
                 cache_hit_rate = (skipped / total_predictions * 100) if total_predictions > 0 else 0
 
+                if self.metrics:
+                    for _ in range(fetched):
+                        self.metrics.log_prefetch_miss()
+                    for _ in range(skipped):
+                        self.metrics.log_prefetch_hit()
+
                 # Get updated stats
                 dynamic_stats = self.local_vdb.get_dynamic_stats()
                 anchor_stats = self.anchor_system.get_anchor_stats()
@@ -702,7 +713,7 @@ class HybridRouter:
         for anchor in strong_anchors[:3]:
             pred_vec = self.anchor_system.generate_trajectory_prediction(
                 query_vector,
-                anchor.centroid if hasattr(anchor, "centroid") else anchor["vector"],
+                anchor.centroid if hasattr(anchor, "centroid") else anchor.vector,
                 momentum=0.9,
             )
             predictions.append(pred_vec)

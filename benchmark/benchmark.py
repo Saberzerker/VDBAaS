@@ -19,6 +19,7 @@ Date: 2025-11-30
 import sys
 import time
 import argparse
+import subprocess
 from pathlib import Path
 from typing import Optional, List, Tuple
 import numpy as np
@@ -42,24 +43,35 @@ from benchmark.benchmark_config import config as benchmark_config, validate_conf
 from benchmark.data_loader import DataLoader
 from benchmark.query_generator import QueryGenerator
 from benchmark.visualizer import BenchmarkVisualizer
-from benchmark.eval_metrics import compute_ranking_metrics, summarize_query_metrics
+from benchmark.eval_metrics import (
+    compute_ranking_metrics,
+    summarize_query_metrics,
+    summarize_session_metrics,
+)
+from benchmark.workload_utils import (
+    derive_collection_name,
+    derive_local_data_dirs,
+    resolve_workload_dir,
+)
 
 
 class HybridVDBBenchmark:
     """
     Main benchmark orchestrator.
     """
-    
+
     def __init__(
         self,
         test_mode: str = "full",
         custom_queries_file: Optional[str] = None,
         manifest_file: Optional[str] = None,
-        top_k: int = 5
+        top_k: int = 5,
+        variant: str = "full_hybrid",
+        collection_name: Optional[str] = None,
     ):
         """
         Initialize benchmark.
-        
+
         Args:
             test_mode: "quick" (100 queries) or "full" (1000 queries)
             custom_queries_file: Optional path to custom queries
@@ -68,11 +80,19 @@ class HybridVDBBenchmark:
         self.custom_queries_file = custom_queries_file
         self.manifest_file = manifest_file
         self.top_k = top_k
-        
+        self.variant = variant
+        self.workload_dir = resolve_workload_dir(manifest_file=manifest_file)
+        self.git_sha = self._get_git_sha()
+        self.collection_name = collection_name or (
+            derive_collection_name(self.workload_dir) if self.workload_dir else None
+        )
+        self.permanent_dir: Optional[Path] = None
+        self.dynamic_dir: Optional[Path] = None
+
         # Validate configuration
         if not validate_config():
             raise ValueError("Invalid configuration. Check your .env file.")
-        
+
         # Determine query count
         if manifest_file:
             with open(manifest_file, "r", encoding="utf-8") as handle:
@@ -81,67 +101,102 @@ class HybridVDBBenchmark:
             self.num_queries = benchmark_config.QUICK_TEST_SIZE
         else:
             self.num_queries = benchmark_config.FULL_TEST_SIZE
-        
+
         # Print configuration
         self._print_header()
-        
+
         # Initialize components
         self.data_loader = DataLoader()
         self.query_generator = QueryGenerator(self.data_loader)
         self.visualizer = BenchmarkVisualizer(test_mode)
-        
+
         # VDB system (initialized later)
         self.router = None
         self.metrics = None
         self.anchor_system = None
         self.local_vdb = None
-        
+
         # Results storage
         self.results = {
-            'config': {
-                'test_mode': test_mode,
-                'num_queries': self.num_queries,
-                'tier1_size': benchmark_config.TIER1_SIZE,
-                'tier2_capacity': benchmark_config.TIER2_CAPACITY,
-                'top_k': self.top_k,
-                'manifest_file': self.manifest_file,
-                'timestamp': time.time(),
+            "config": {
+                "test_mode": test_mode,
+                "num_queries": self.num_queries,
+                "tier1_size": benchmark_config.TIER1_SIZE,
+                "tier2_capacity": benchmark_config.TIER2_CAPACITY,
+                "top_k": self.top_k,
+                "variant": self.variant,
+                "manifest_file": self.manifest_file,
+                "collection_name": self.collection_name,
+                "git_sha": self.git_sha,
+                "embedding_model": benchmark_config.EMBEDDING_MODEL,
+                "timestamp": time.time(),
             },
-            'per_query': [],
-            'anchor_snapshots': [],
-            'cache_snapshots': [],
+            "per_query": [],
+            "anchor_snapshots": [],
+            "cache_snapshots": [],
         }
-    
+
     def _print_header(self):
         """Print benchmark header."""
-        print("="*70)
+        print("=" * 70)
         print("HYBRID VDB BENCHMARK")
-        print("="*70)
+        print("=" * 70)
         print(f"Test Mode:        {self.test_mode.upper()}")
+        print(f"Variant:          {self.variant}")
         print(f"Total Queries:    {self.num_queries:,}")
         print(f"\nStorage Configuration:")
         print(f"  TIER 1 (Perm):  {benchmark_config.TIER1_SIZE:,} docs")
         print(f"  TIER 2 (Dyn):   {benchmark_config.TIER2_CAPACITY:,} capacity")
         print(f"  TIER 3 (Cloud): configured Qdrant collection")
-        
+
         if self.test_mode == "full":
             in_count = int(self.num_queries * benchmark_config.IN_DATASET_RATIO)
             edge_count = int(self.num_queries * benchmark_config.EDGE_CASE_RATIO)
             ood_count = int(self.num_queries * benchmark_config.OOD_RATIO)
-            
+
             print(f"\nQuery Distribution:")
-            print(f"  In-dataset:     {in_count} ({benchmark_config.IN_DATASET_RATIO*100:.0f}%)")
-            print(f"  Edge cases:     {edge_count} ({benchmark_config.EDGE_CASE_RATIO*100:.0f}%)")
-            print(f"  Out-of-dist:    {ood_count} ({benchmark_config.OOD_RATIO*100:.0f}%)")
-        
+            print(
+                f"  In-dataset:     {in_count} ({benchmark_config.IN_DATASET_RATIO * 100:.0f}%)"
+            )
+            print(
+                f"  Edge cases:     {edge_count} ({benchmark_config.EDGE_CASE_RATIO * 100:.0f}%)"
+            )
+            print(
+                f"  Out-of-dist:    {ood_count} ({benchmark_config.OOD_RATIO * 100:.0f}%)"
+            )
+
         est_time = self.num_queries * benchmark_config.QUERY_INTERVAL_MS / 1000 / 60
         print(f"\nEstimated Time:   ~{est_time:.1f} minutes")
-        print("="*70)
-    
+        print("=" * 70)
+
+    def _get_git_sha(self) -> Optional[str]:
+        """Best-effort git SHA for reproducible benchmark artifacts."""
+        try:
+            return subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=PROJECT_ROOT,
+                text=True,
+            ).strip()
+        except Exception:
+            return None
+
+    def _resolve_output_dir(self) -> Path:
+        """Resolve the benchmark output directory for the active workload/variant."""
+        output_dir = benchmark_config.RESULTS_DIR / self.test_mode / self.variant
+        if self.manifest_file:
+            workload_name = Path(self.manifest_file).resolve().parent.name
+            output_dir = (
+                benchmark_config.RESULTS_DIR
+                / workload_name
+                / self.test_mode
+                / self.variant
+            )
+        return output_dir
+
     def initialize_vdb_system(self):
         """Initialize VDB components."""
         print("\n[VDB] Initializing Hybrid VDB system...")
-        
+
         # Create middleware config
         config = Config()
         config.DYNAMIC_LAYER_CAPACITY = benchmark_config.TIER2_CAPACITY
@@ -150,7 +205,24 @@ class HybridVDBBenchmark:
         config.PREFETCH_ENABLED = benchmark_config.PREFETCH_ENABLED
         config.USE_HNSW = benchmark_config.USE_HNSW
         config.USE_QUANTIZATION = benchmark_config.USE_QUANTIZATION
-        
+        if self.workload_dir:
+            permanent_dir, dynamic_dir = derive_local_data_dirs(self.workload_dir)
+            config.BASE_LAYER_PATH = str(permanent_dir)
+            config.DYNAMIC_LAYER_PATH = str(dynamic_dir)
+        if self.collection_name:
+            config.CLOUD_COLLECTION_NAME = self.collection_name
+
+        self.permanent_dir = Path(config.BASE_LAYER_PATH).resolve()
+        self.dynamic_dir = Path(config.DYNAMIC_LAYER_PATH).resolve()
+        self.collection_name = config.CLOUD_COLLECTION_NAME
+        self.results["config"].update(
+            {
+                "collection_name": self.collection_name,
+                "permanent_dir": str(self.permanent_dir),
+                "dynamic_dir": str(self.dynamic_dir),
+            }
+        )
+
         # Initialize components
         self.local_vdb = LocalVDB(config)
         self.cloud_vdb = QdrantCloudClient(
@@ -162,263 +234,501 @@ class HybridVDBBenchmark:
         self.semantic_cache = SemanticClusterCache()
         self.anchor_system = AnchorSystem()
         self.metrics = MetricsTracker()
-        
+
         # Create router
+        prefetch_enabled = benchmark_config.PREFETCH_ENABLED and self.variant not in {
+            "no_prefetch",
+            "local_only",
+            "cloud_only",
+        }
         self.router = HybridRouter(
             local_vdb=self.local_vdb,
             cloud_vdb=self.cloud_vdb,
             semantic_cache=self.semantic_cache,
             anchor_system=self.anchor_system,
-            metrics=self.metrics
+            metrics=self.metrics,
+            prefetch_enabled=prefetch_enabled,
+            routing_mode=self.variant,
         )
-        
-        print("[VDB] ✅ System initialized")
-    
-    def get_queries(self) -> Tuple[List[str], List[str], np.ndarray, Optional[List[str]], Optional[List[List[str]]]]:
+
+        print("[VDB] âœ… System initialized")
+        print(f"[VDB] Permanent dir:   {self.permanent_dir}")
+        print(f"[VDB] Dynamic dir:     {self.dynamic_dir}")
+
+    def get_queries(
+        self,
+    ) -> Tuple[
+        List[str],
+        List[str],
+        np.ndarray,
+        Optional[List[str]],
+        Optional[List[List[str]]],
+        Optional[List[dict]],
+    ]:
         """
         Get queries based on test mode.
-        
+
         Returns:
             (query_ids, query_texts, query_embeddings, query_types)
         """
         if self.manifest_file:
             print(f"\n[QUERIES] Loading labeled workload from {self.manifest_file}...")
-            query_ids, query_texts, query_embeddings, query_types, expected_ids = self.query_generator.load_manifest_queries(
-                self.manifest_file,
-                limit=self.num_queries
+            (
+                query_ids,
+                query_texts,
+                query_embeddings,
+                query_types,
+                expected_ids,
+                query_metadata,
+            ) = self.query_generator.load_manifest_queries(
+                self.manifest_file, limit=self.num_queries
             )
 
         elif self.test_mode == "quick" and self.custom_queries_file:
             # Load from file
             print(f"\n[QUERIES] Loading from {self.custom_queries_file}...")
-            query_ids, query_texts, query_embeddings = \
+            query_ids, query_texts, query_embeddings = (
                 self.query_generator.load_custom_queries(
-                    self.custom_queries_file,
-                    limit=self.num_queries
+                    self.custom_queries_file, limit=self.num_queries
                 )
+            )
             query_types = None
             expected_ids = None
-            
+            query_metadata = None
+
         elif self.test_mode == "quick":
             # Sample from dataset
             print(f"\n[QUERIES] Sampling {self.num_queries} quick test queries...")
-            query_ids, query_texts, query_embeddings = \
+            query_ids, query_texts, query_embeddings = (
                 self.query_generator.generate_quick_queries(self.num_queries)
+            )
             query_types = None
             expected_ids = None
-            
+            query_metadata = None
+
         else:
             # Full test with realistic distribution
-            print(f"\n[QUERIES] Generating {self.num_queries} queries with realistic mix...")
-            query_ids, query_texts, query_embeddings, query_types = \
+            print(
+                f"\n[QUERIES] Generating {self.num_queries} queries with realistic mix..."
+            )
+            query_ids, query_texts, query_embeddings, query_types = (
                 self.query_generator.generate_full_test_queries(
                     total=self.num_queries,
                     in_dataset_ratio=benchmark_config.IN_DATASET_RATIO,
                     edge_case_ratio=benchmark_config.EDGE_CASE_RATIO,
-                    ood_ratio=benchmark_config.OOD_RATIO
+                    ood_ratio=benchmark_config.OOD_RATIO,
                 )
+            )
             expected_ids = None
-        
-        return query_ids, query_texts, query_embeddings, query_types, expected_ids
-    
+            query_metadata = None
+
+        return (
+            query_ids,
+            query_texts,
+            query_embeddings,
+            query_types,
+            expected_ids,
+            query_metadata,
+        )
+
+    def validate_labeled_workload_alignment(
+        self, expected_ids: Optional[List[List[str]]]
+    ):
+        """
+        Fail fast if labeled expected_ids do not exist in the active cloud collection.
+
+        This catches a common offline-eval error: running qrels from one corpus against
+        a different collection or against a collection seeded with row indices instead
+        of canonical corpus IDs.
+        """
+        if not expected_ids:
+            return
+
+        sample_expected_ids = []
+        for row in expected_ids:
+            for item_id in row:
+                value = str(item_id)
+                if value not in sample_expected_ids:
+                    sample_expected_ids.append(value)
+                if len(sample_expected_ids) >= 20:
+                    break
+            if len(sample_expected_ids) >= 20:
+                break
+
+        if not sample_expected_ids:
+            return
+
+        retrieved_vectors = self.cloud_vdb.get_vectors_by_ids(sample_expected_ids)
+        if retrieved_vectors:
+            print(
+                f"[VALIDATION] Labeled workload aligned: found {len(retrieved_vectors)} "
+                f"of {len(sample_expected_ids)} sampled expected_ids in cloud collection"
+            )
+            return
+
+        raise ValueError(
+            "Labeled workload does not align with the active Qdrant collection. "
+            "Sampled expected_ids from the manifest were not found in cloud storage. "
+            "This usually means you are evaluating SciFact/BEIR qrels against the wrong "
+            "corpus or the collection was seeded with row indices instead of canonical doc IDs. "
+            f"Seed the workload corpus into collection '{self.collection_name}' before benchmarking."
+        )
+
     def run_benchmark(
         self,
         query_ids: List[str],
         query_texts: List[str],
         query_embeddings: np.ndarray,
         query_types: Optional[List[str]] = None,
-        expected_ids: Optional[List[List[str]]] = None
+        expected_ids: Optional[List[List[str]]] = None,
+        query_metadata: Optional[List[dict]] = None,
     ):
         """Execute benchmark queries."""
-        print("\n" + "="*70)
+        print("\n" + "=" * 70)
         print("STARTING BENCHMARK")
-        print("="*70)
-        
+        print("=" * 70)
+
         start_time = time.time()
         snapshot_interval = 10 if self.test_mode == "quick" else 50
-        
+
         for i in tqdm(range(len(query_ids)), desc="Running queries"):
             qid = query_ids[i]
             qtext = query_texts[i]
             qvec = query_embeddings[i]
             qtype = query_types[i] if query_types else "unknown"
-            
+            metadata = query_metadata[i] if query_metadata else {}
+
             # Execute query
             result = self.router.search(
-                query_vector=qvec,
-                query_id=qid,
-                query_text=qtext,
-                k=self.top_k
+                query_vector=qvec, query_id=qid, query_text=qtext, k=self.top_k
             )
-            
+
             # Record result
             row = {
-                'query_num': i + 1,
-                'query_id': qid,
-                'query_type': qtype,
-                'query_text': qtext[:80],
-                'latency_ms': result['latency_ms'],
-                'source': result['source'],
-                'confidence': result.get('confidence', 0),
-                'timestamp': time.time() - start_time,
+                "query_num": i + 1,
+                "query_id": qid,
+                "query_type": qtype,
+                "query_text": qtext[:80],
+                "latency_ms": result["latency_ms"],
+                "source": result["source"],
+                "confidence": result.get("confidence", 0),
+                "timestamp": time.time() - start_time,
+                "variant": result.get("variant", self.variant),
+                "parallel_search_latency_ms": result.get("parallel_search_latency_ms"),
+                "tier3_latency_ms": result.get("tier3_latency_ms"),
+                "best_local_tier": result.get("best_local_tier"),
+                "best_local_distance": result.get("best_local_distance"),
+                "best_local_similarity": result.get("best_local_similarity"),
+                "tier1_results": result.get("tier1_results"),
+                "tier2_results": result.get("tier2_results"),
+                "dynamic_size_before": result.get("dynamic_size_before"),
+                "dynamic_size_after": result.get("dynamic_size_after"),
+                "dynamic_capacity": result.get("dynamic_capacity"),
+                "cache_admitted_count": result.get("cache_admitted_count", 0),
+                "cache_evicted_count": result.get("cache_evicted_count", 0),
+                "cache_duplicate_skip_count": result.get(
+                    "cache_duplicate_skip_count", 0
+                ),
+                "cache_insert_failed_count": result.get("cache_insert_failed_count", 0),
+                "local_confident_hit": result.get("local_confident_hit"),
+                "session_id": metadata.get("session_id"),
+                "turn_id": metadata.get("turn_id"),
+                "trace_id": metadata.get("trace_id"),
+                "order_index": metadata.get("order_index"),
             }
             if expected_ids is not None:
-                row['expected_ids_count'] = len(expected_ids[i])
-                ranking = compute_ranking_metrics(result.get('ids', []), expected_ids[i], k=self.top_k)
+                row["expected_ids_count"] = len(expected_ids[i])
+                ranking = compute_ranking_metrics(
+                    result.get("ids", []), expected_ids[i], k=self.top_k
+                )
                 if ranking:
                     row.update(ranking)
-            self.results['per_query'].append(row)
-            
+            self.results["per_query"].append(row)
+
             # Take snapshots
             if (i + 1) % snapshot_interval == 0:
                 # Anchor snapshot
                 anchor_stats = self.anchor_system.get_anchor_stats()
-                self.results['anchor_snapshots'].append({
-                    'query_num': i + 1,
-                    **anchor_stats
-                })
-                
+                self.results["anchor_snapshots"].append(
+                    {"query_num": i + 1, **anchor_stats}
+                )
+
                 # Cache snapshot
                 cache_stats = self.local_vdb.get_dynamic_stats()
-                self.results['cache_snapshots'].append({
-                    'query_num': i + 1,
-                    **cache_stats
-                })
-            
+                self.results["cache_snapshots"].append(
+                    {"query_num": i + 1, **cache_stats}
+                )
+
             # Realistic delay
             time.sleep(benchmark_config.QUERY_INTERVAL_MS / 1000.0)
-        
+
         total_time = time.time() - start_time
-        
-        print("\n" + "="*70)
+
+        print("\n" + "=" * 70)
         print("BENCHMARK COMPLETE")
-        print("="*70)
-        print(f"Total time: {total_time:.1f}s ({total_time/60:.1f} min)")
-        print("="*70)
-    
+        print("=" * 70)
+        print(f"Total time: {total_time:.1f}s ({total_time / 60:.1f} min)")
+        print("=" * 70)
+
     def analyze_results(self):
         """Analyze and display results."""
-        print("\n" + "="*70)
+        print("\n" + "=" * 70)
         print("RESULTS ANALYSIS")
-        print("="*70)
-        
+        print("=" * 70)
+
         metrics = self.metrics.get_summary()
         metrics.update(summarize_query_metrics(self.results["per_query"]))
+        metrics.update(summarize_session_metrics(self.results["per_query"]))
+        metrics.update(
+            {
+                "dynamic_admissions_total": int(
+                    sum(
+                        row.get("cache_admitted_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
+                "dynamic_evictions_total": int(
+                    sum(
+                        row.get("cache_evicted_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
+                "dynamic_duplicate_skips_total": int(
+                    sum(
+                        row.get("cache_duplicate_skip_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
+                "dynamic_insert_failures_total": int(
+                    sum(
+                        row.get("cache_insert_failed_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
+            }
+        )
         self.results["summary"] = metrics
-        
+
         # Overall performance
-        print("\n📊 OVERALL PERFORMANCE:")
+        print("\nðŸ“Š OVERALL PERFORMANCE:")
         print(f"Total queries:        {metrics['total_queries']:,}")
         print(f"Avg latency:          {metrics['avg_latency']:.1f}ms")
         print(f"P50 latency:          {metrics['p50_latency']:.1f}ms")
         print(f"P95 latency:          {metrics['p95_latency']:.1f}ms")
         print(f"Min latency:          {metrics['min_latency']:.1f}ms")
         print(f"Max latency:          {metrics['max_latency']:.1f}ms")
-        
+
         # Hit rates
-        print("\n🎯 HIT RATES:")
+        print("\nðŸŽ¯ HIT RATES:")
         print(f"TIER 1 (Permanent):   {metrics['tier1_hit_rate']:.1f}%")
         print(f"TIER 2 (Dynamic):     {metrics['tier2_hit_rate']:.1f}%")
         print(f"TIER 3 (Cloud):       {metrics['tier3_hit_rate']:.1f}%")
         print(f"Local Total (T1+T2):  {metrics['local_hit_rate']:.1f}%")
-        
+
         if metrics.get("labeled_queries", 0):
             print("\nRETRIEVAL QUALITY:")
             print(f"Labeled queries:      {int(metrics['labeled_queries'])}")
-            print(f"Recall@{self.top_k}:           {metrics.get('mean_recall_at_k', 0.0):.3f}")
-            print(f"MRR@{self.top_k}:              {metrics.get('mean_mrr_at_k', 0.0):.3f}")
-            print(f"nDCG@{self.top_k}:             {metrics.get('mean_ndcg_at_k', 0.0):.3f}")
+            print(
+                f"Recall@{self.top_k}:           {metrics.get('mean_recall_at_k', 0.0):.3f}"
+            )
+            print(
+                f"MRR@{self.top_k}:              {metrics.get('mean_mrr_at_k', 0.0):.3f}"
+            )
+            print(
+                f"nDCG@{self.top_k}:             {metrics.get('mean_ndcg_at_k', 0.0):.3f}"
+            )
             print(f"Success@1:            {metrics.get('mean_success_at_1', 0.0):.3f}")
 
+        if metrics.get("session_count", 0):
+            print("\nSESSION WORKLOAD:")
+            print(f"Sessions:             {int(metrics['session_count'])}")
+            print(
+                f"Mean turns/session:   {metrics.get('mean_turns_per_session', 0.0):.2f}"
+            )
+            print(
+                f"Turn-1 local hit:     {metrics.get('turn1_local_hit_rate', 0.0) * 100:.1f}%"
+            )
+            print(
+                f"Later-turn local hit: {metrics.get('later_turn_local_hit_rate', 0.0) * 100:.1f}%"
+            )
+            print(
+                f"Mean session local:   {metrics.get('mean_session_local_hit_rate', 0.0) * 100:.1f}%"
+            )
+            if metrics.get("mean_session_recall_at_k") is not None:
+                print(
+                    f"Mean session Recall@{self.top_k}: {metrics.get('mean_session_recall_at_k', 0.0):.3f}"
+                )
+            if metrics.get("mean_session_mrr_at_k") is not None:
+                print(
+                    f"Mean session MRR@{self.top_k}:    {metrics.get('mean_session_mrr_at_k', 0.0):.3f}"
+                )
+            if metrics.get("mean_session_ndcg_at_k") is not None:
+                print(
+                    f"Mean session nDCG@{self.top_k}:   {metrics.get('mean_session_ndcg_at_k', 0.0):.3f}"
+                )
+
         # Learning progression
-        if len(self.results['anchor_snapshots']) > 0:
-            final_anchors = self.results['anchor_snapshots'][-1]
-            
-            print("\n⚓ ANCHOR SYSTEM:")
+        if len(self.results["anchor_snapshots"]) > 0:
+            final_anchors = self.results["anchor_snapshots"][-1]
+            anchor_types = final_anchors.get("anchor_types", {})
+
+            print("\nâš“ ANCHOR SYSTEM:")
             print(f"Total anchors:        {final_anchors.get('total_anchors', 0)}")
-            print(f"  Weak:               {final_anchors.get('weak_anchors', 0)}")
-            print(f"  Medium:             {final_anchors.get('medium_anchors', 0)}")
-            print(f"  Strong:             {final_anchors.get('strong_anchors', 0)}")
-            print(f"  Permanent:          {final_anchors.get('permanent_anchors', 0)}")
-        
-        if len(self.results['cache_snapshots']) > 0:
-            final_cache = self.results['cache_snapshots'][-1]
-            
-            print("\n💾 DYNAMIC CACHE:")
-            print(f"Size:                 {final_cache.get('current_size', 0):,} / "
-                  f"{final_cache.get('capacity', 0):,}")
+            print(
+                f"  Weak:               {anchor_types.get('weak', final_anchors.get('weak_anchors', 0))}"
+            )
+            print(
+                f"  Medium:             {anchor_types.get('medium', final_anchors.get('medium_anchors', 0))}"
+            )
+            print(
+                f"  Strong:             {anchor_types.get('strong', final_anchors.get('strong_anchors', 0))}"
+            )
+            print(
+                f"  Permanent:          {anchor_types.get('permanent', final_anchors.get('permanent_anchors', 0))}"
+            )
+            print(f"Active predictions:   {final_anchors.get('active_predictions', 0)}")
+            print(
+                f"Prediction accuracy:  {final_anchors.get('prediction_accuracy', 0.0):.1f}%"
+            )
+
+        if len(self.results["cache_snapshots"]) > 0:
+            final_cache = self.results["cache_snapshots"][-1]
+
+            print("\nðŸ’¾ DYNAMIC CACHE:")
+            print(
+                f"Size:                 {final_cache.get('current_size', 0):,} / "
+                f"{final_cache.get('capacity', 0):,}"
+            )
             print(f"Fill rate:            {final_cache.get('fill_rate', 0):.1f}%")
             print(f"Avg weight:           {final_cache.get('avg_weight', 0):.2f}")
-        
+
+        print("\nCACHE ADMISSION:")
+        print(f"Admitted:             {metrics.get('dynamic_admissions_total', 0)}")
+        print(f"Evicted:              {metrics.get('dynamic_evictions_total', 0)}")
+        print(
+            f"Duplicate skips:      {metrics.get('dynamic_duplicate_skips_total', 0)}"
+        )
+        print(
+            f"Insert failures:      {metrics.get('dynamic_insert_failures_total', 0)}"
+        )
+
         # Speedup
         cloud_latency = 200
-        speedup = (cloud_latency / metrics['avg_latency']) if metrics['avg_latency'] else 0.0
-        
-        print("\n🚀 SPEEDUP:")
+        speedup = (
+            (cloud_latency / metrics["avg_latency"]) if metrics["avg_latency"] else 0.0
+        )
+
+        print("\nðŸš€ SPEEDUP:")
         print(f"Cloud-only baseline:  {cloud_latency}ms")
         print(f"Hybrid system:        {metrics['avg_latency']:.1f}ms")
-        print(f"Speedup:              {speedup:.1f}× faster")
-        
-        print("\n" + "="*70)
-    
+        print(f"Speedup:              {speedup:.1f}Ã— faster")
+
+        print("\n" + "=" * 70)
+
     def save_results(self):
         """Save results to files."""
-        output_dir = benchmark_config.RESULTS_DIR / self.test_mode
-        if self.manifest_file:
-            workload_name = Path(self.manifest_file).resolve().parent.name
-            output_dir = benchmark_config.RESULTS_DIR / workload_name / self.test_mode
+        output_dir = self._resolve_output_dir()
         output_dir.mkdir(parents=True, exist_ok=True)
-        
+
         print(f"\n[SAVE] Saving results to {output_dir}...")
-        
+
         # Save JSON
         import json
+
         json_file = output_dir / "results.json"
-        with open(json_file, 'w') as f:
+        with open(json_file, "w") as f:
             json.dump(self.results, f, indent=2, default=str)
-        print(f"[SAVE] ✅ JSON: {json_file.name}")
-        
+        print(f"[SAVE] âœ… JSON: {json_file.name}")
+
+        run_manifest = {
+            "git_sha": self.git_sha,
+            "variant": self.variant,
+            "mode": self.test_mode,
+            "manifest_file": str(Path(self.manifest_file).resolve())
+            if self.manifest_file
+            else None,
+            "collection_name": self.collection_name,
+            "permanent_dir": str(self.permanent_dir) if self.permanent_dir else None,
+            "dynamic_dir": str(self.dynamic_dir) if self.dynamic_dir else None,
+            "embedding_model": benchmark_config.EMBEDDING_MODEL,
+            "tier1_size": benchmark_config.TIER1_SIZE,
+            "tier2_capacity": benchmark_config.TIER2_CAPACITY,
+            "top_k": self.top_k,
+            "timestamp": time.time(),
+        }
+        manifest_file = output_dir / "run_manifest.json"
+        with open(manifest_file, "w") as f:
+            json.dump(run_manifest, f, indent=2)
+        print(f"[SAVE] âœ… MANIFEST: {manifest_file.name}")
+
         # Save CSV
         import pandas as pd
-        df = pd.DataFrame(self.results['per_query'])
+
+        df = pd.DataFrame(self.results["per_query"])
         csv_file = output_dir / "results.csv"
         df.to_csv(csv_file, index=False)
-        print(f"[SAVE] ✅ CSV: {csv_file.name}")
-    
+        print(f"[SAVE] âœ… CSV: {csv_file.name}")
+
     def run(self):
         """Run complete benchmark pipeline."""
         try:
             # Initialize VDB
             self.initialize_vdb_system()
-            
+
             # Get queries
-            query_ids, query_texts, query_embeddings, query_types, expected_ids = self.get_queries()
-            
+            (
+                query_ids,
+                query_texts,
+                query_embeddings,
+                query_types,
+                expected_ids,
+                query_metadata,
+            ) = self.get_queries()
+
+            # Validate labeled workload against active collection before spending minutes benchmarking.
+            self.validate_labeled_workload_alignment(expected_ids)
+
             # Run benchmark
-            self.run_benchmark(query_ids, query_texts, query_embeddings, query_types, expected_ids)
-            
+            self.run_benchmark(
+                query_ids,
+                query_texts,
+                query_embeddings,
+                query_types,
+                expected_ids,
+                query_metadata,
+            )
+
+            # Make the final cache state inspectable and reproducible.
+            self.router.wait_for_background_prefetch()
+            self.local_vdb.save_state()
+
             # Analyze
             self.analyze_results()
-            
+
             # Visualize
             self.visualizer.generate_plots(self.results)
-            
+
             # Save
             self.save_results()
-            
-            print("\n" + "="*70)
-            print("✅ BENCHMARK COMPLETE!")
-            print("="*70)
-            print(f"Results: {benchmark_config.RESULTS_DIR / self.test_mode}")
-            
+
+            print("\n" + "=" * 70)
+            print("âœ… BENCHMARK COMPLETE!")
+            print("=" * 70)
+            final_dir = self._resolve_output_dir()
+            print(f"Results: {final_dir}")
+
         except KeyboardInterrupt:
-            print("\n\n⚠️  Benchmark interrupted by user")
+            print("\n\nâš ï¸  Benchmark interrupted by user")
             print("Partial results saved.")
+            if self.router and self.local_vdb:
+                self.router.wait_for_background_prefetch(timeout_s=5.0)
+                self.local_vdb.save_state()
             self.save_results()
-            
+
         except Exception as e:
-            print(f"\n❌ BENCHMARK FAILED: {e}")
+            print(f"\nâŒ BENCHMARK FAILED: {e}")
             import traceback
+
             traceback.print_exc()
 
 
@@ -431,49 +741,64 @@ def main():
 Examples:
   # Quick test (100 queries)
   python benchmark.py --mode quick
-  
+
   # Quick test with custom queries
   python benchmark.py --mode quick --queries-file queries/custom_queries.txt
-  
+
   # Full test (1000 queries, 65/25/10 distribution)
   python benchmark.py --mode full
-        """
-    )
-    
-    parser.add_argument(
-        '--mode',
-        choices=['quick', 'full'],
-        default='full',
-        help='Test mode: quick (100) or full (1000 queries)'
-    )
-    
-    parser.add_argument(
-        '--queries-file',
-        type=str,
-        help='Path to custom queries file (for quick mode)'
+        """,
     )
 
     parser.add_argument(
-        '--manifest-file',
-        type=str,
-        help='Path to a JSONL manifest with payload and expected_ids'
+        "--mode",
+        choices=["quick", "full"],
+        default="full",
+        help="Test mode: quick (100) or full (1000 queries)",
     )
 
     parser.add_argument(
-        '--top-k',
-        type=int,
-        default=5,
-        help='Top-k results to request and evaluate'
+        "--queries-file", type=str, help="Path to custom queries file (for quick mode)"
     )
-    
+
+    parser.add_argument(
+        "--manifest-file",
+        type=str,
+        help="Path to a JSONL manifest with payload and expected_ids",
+    )
+
+    parser.add_argument(
+        "--top-k", type=int, default=5, help="Top-k results to request and evaluate"
+    )
+
+    parser.add_argument(
+        "--variant",
+        choices=[
+            "full_hybrid",
+            "reactive_cache",
+            "no_prefetch",
+            "local_only",
+            "cloud_only",
+        ],
+        default="full_hybrid",
+        help="Benchmark variant to run",
+    )
+    parser.add_argument(
+        "--collection-name",
+        type=str,
+        help="Optional Qdrant collection override. For workload manifests, defaults to a derived workload-specific collection name.",
+    )
+
     args = parser.parse_args()
-    
+
     # Run benchmark
     benchmark = HybridVDBBenchmark(
         test_mode=args.mode,
         custom_queries_file=args.queries_file,
         manifest_file=args.manifest_file,
-        top_k=args.top_k
+        top_k=args.top_k,
+        variant=args.variant,
+        collection_name=args.collection_name,
     )
     benchmark.run()
 

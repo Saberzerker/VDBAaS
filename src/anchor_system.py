@@ -19,12 +19,13 @@ Author: Saberzerker
 Date: 2025-11-17 00:35 UTC
 """
 
-import numpy as np
-import time
 import logging
-from typing import List, Dict, Optional, Tuple
+import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
 
 from src.config import (
     ANCHOR_WEAK_THRESHOLD,
@@ -37,6 +38,12 @@ from src.config import (
 )
 
 logger = logging.getLogger(__name__)
+PREDICTION_HORIZON_QUERIES = 3
+MIN_ANCHOR_ATTEMPTS = 20
+MEDIUM_ANCHOR_HIT_RATE = 0.10
+STRONG_ANCHOR_HIT_RATE = 0.25
+PERMANENT_ANCHOR_MIN_ATTEMPTS = 50
+PERMANENT_ANCHOR_HIT_RATE = 0.40
 
 
 class AnchorType(Enum):
@@ -75,6 +82,17 @@ class Anchor:
     metadata: Dict
 
 
+@dataclass
+class PendingPrediction:
+    """Tracks a prediction until it matches or expires."""
+
+    id: int
+    vector: np.ndarray
+    anchor_id: int
+    created_query_num: int
+    expiry_query_num: int
+
+
 class AnchorSystem:
     """
     Manages anchor graph and generates trajectory predictions.
@@ -93,7 +111,7 @@ class AnchorSystem:
         self.anchor_counter = 0
 
         # Active predictions for matching
-        self.active_predictions = {}  # {prediction_id: (vector, anchor_id)}
+        self.active_predictions = {}  # {prediction_id: PendingPrediction}
         self.prediction_counter = 0
 
         logger.info("[ANCHORS] Initialized anchor system")
@@ -264,7 +282,13 @@ class AnchorSystem:
         pred = pred / np.linalg.norm(pred)
         return pred
 
-    def register_prediction(self, prediction_vector: np.ndarray, anchor_id: int):
+    def register_prediction(
+        self,
+        prediction_vector: np.ndarray,
+        anchor_id: int,
+        created_query_num: int,
+        horizon_queries: int = PREDICTION_HORIZON_QUERIES,
+    ):
         """
         Register prediction for future matching.
 
@@ -273,7 +297,13 @@ class AnchorSystem:
         pred_id = self.prediction_counter
         self.prediction_counter += 1
 
-        self.active_predictions[pred_id] = (prediction_vector.copy(), anchor_id)
+        self.active_predictions[pred_id] = PendingPrediction(
+            id=pred_id,
+            vector=prediction_vector.copy(),
+            anchor_id=anchor_id,
+            created_query_num=created_query_num,
+            expiry_query_num=created_query_num + horizon_queries,
+        )
 
         logger.debug(
             f"[PREDICTIONS] Registered prediction #{pred_id} from Anchor #{anchor_id}"
@@ -284,7 +314,7 @@ class AnchorSystem:
     # ═══════════════════════════════════════════════════════════
 
     def check_prediction_match(
-        self, query_vector: np.ndarray, query_id: str
+        self, query_vector: np.ndarray, query_id: str, query_number: Optional[int] = None
     ) -> Optional[Tuple[int, int, float]]:
         """
         Check if query matches any active predictions.
@@ -307,14 +337,17 @@ class AnchorSystem:
         best_pred_id = None
         best_anchor_id = None
 
-        for pred_id, (pred_vec, anchor_id) in self.active_predictions.items():
+        for pred_id, pending in self.active_predictions.items():
+            if query_number is not None and pending.expiry_query_num < query_number:
+                continue
+
             # Calculate similarity
-            similarity = self._cosine_similarity(query_vector, pred_vec)
+            similarity = self._cosine_similarity(query_vector, pending.vector)
 
             if similarity > best_similarity:
                 best_similarity = similarity
                 best_pred_id = pred_id
-                best_anchor_id = anchor_id
+                best_anchor_id = pending.anchor_id
                 best_match = pred_id
 
         # Check threshold
@@ -331,6 +364,42 @@ class AnchorSystem:
             return best_pred_id, best_anchor_id, best_similarity
 
         return None
+
+    def expire_predictions(self, current_query_num: int) -> List[int]:
+        """
+        Expire stale predictions and assign at most one miss per source anchor.
+
+        Returns:
+            List of source anchor ids that were penalized for expiry.
+        """
+        expired_ids = [
+            pred_id
+            for pred_id, pending in self.active_predictions.items()
+            if pending.expiry_query_num <= current_query_num
+        ]
+        if not expired_ids:
+            return []
+
+        expired_anchor_ids = []
+        seen_anchor_ids = set()
+        for pred_id in expired_ids:
+            pending = self.active_predictions.pop(pred_id, None)
+            if pending is None:
+                continue
+            if pending.anchor_id in seen_anchor_ids:
+                continue
+            seen_anchor_ids.add(pending.anchor_id)
+            expired_anchor_ids.append(pending.anchor_id)
+
+        for anchor_id in expired_anchor_ids:
+            self.weaken_anchor(anchor_id, penalty=0.5)
+
+        if expired_anchor_ids:
+            logger.debug(
+                f"[PREDICTIONS] Expired predictions for {len(expired_anchor_ids)} anchor(s)"
+            )
+
+        return expired_anchor_ids
 
     # ═══════════════════════════════════════════════════════════
     # REINFORCEMENT (STRENGTHEN/WEAKEN)
@@ -359,13 +428,13 @@ class AnchorSystem:
 
         # Update type based on strength
         old_type = anchor.anchor_type
-        anchor.anchor_type = self._determine_anchor_type(anchor.strength)
+        anchor.anchor_type = self._determine_anchor_type(anchor)
 
         # Propagate to parent (they deserve credit too!)
         if anchor.parent_id is not None and anchor.parent_id in self.anchors:
             parent = self.anchors[anchor.parent_id]
             parent.strength += reward * 0.5  # Half credit
-            parent.anchor_type = self._determine_anchor_type(parent.strength)
+            parent.anchor_type = self._determine_anchor_type(parent)
 
         logger.info(
             f"[REINFORCE] Anchor #{anchor_id}: "
@@ -395,7 +464,7 @@ class AnchorSystem:
 
         # Update type
         old_type = anchor.anchor_type
-        anchor.anchor_type = self._determine_anchor_type(anchor.strength)
+        anchor.anchor_type = self._determine_anchor_type(anchor)
 
         logger.debug(
             f"[WEAKEN] Anchor #{anchor_id}: "
@@ -403,16 +472,21 @@ class AnchorSystem:
             f"({old_type.value} → {anchor.anchor_type.value})"
         )
 
-    def _determine_anchor_type(self, strength: float) -> AnchorType:
-        """Determine anchor type based on strength."""
-        if strength >= ANCHOR_PERMANENT_THRESHOLD:
-            return AnchorType.PERMANENT  # ⭐⭐⭐⭐⭐⭐⭐⭐⭐⭐
-        elif strength >= ANCHOR_STRONG_THRESHOLD:
-            return AnchorType.STRONG  # ⭐⭐⭐⭐⭐
-        elif strength >= ANCHOR_MEDIUM_THRESHOLD:
-            return AnchorType.MEDIUM  # ⭐⭐⭐
-        else:
-            return AnchorType.WEAK  # ⭐
+    def _determine_anchor_type(self, anchor: Anchor) -> AnchorType:
+        """Determine anchor type from attempts and hit-rate, with a conservative permanent band."""
+        attempts = anchor.hits + anchor.misses
+        hit_rate = (anchor.hits / attempts) if attempts > 0 else 0.0
+
+        if (
+            attempts >= PERMANENT_ANCHOR_MIN_ATTEMPTS
+            and hit_rate >= PERMANENT_ANCHOR_HIT_RATE
+        ):
+            return AnchorType.PERMANENT
+        if attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate > STRONG_ANCHOR_HIT_RATE:
+            return AnchorType.STRONG
+        if attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate >= MEDIUM_ANCHOR_HIT_RATE:
+            return AnchorType.MEDIUM
+        return AnchorType.WEAK
 
     # ═══════════════════════════════════════════════════════════
     # DECAY & EVICTION
@@ -509,6 +583,7 @@ class AnchorSystem:
             "avg_strength": total_strength / len(self.anchors),
             "max_strength": max(a.strength for a in self.anchors.values()),
             "prediction_accuracy": prediction_accuracy,
+            "prediction_attempts": total_predictions,
             "total_hits": total_hits,
             "total_misses": total_predictions - total_hits,
         }

@@ -73,3 +73,97 @@ def summarize_query_metrics(rows: list[dict[str, Any]]) -> dict[str, float]:
         if values:
             summary[f'mean_{metric_name}'] = sum(values) / len(values)
     return summary
+
+
+def summarize_session_metrics(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Aggregate session-aware metrics when ordered session metadata is present."""
+    session_rows = [row for row in rows if row.get('session_id') not in (None, '', 'None')]
+    if not session_rows:
+        return {}
+
+    local_sources = {'tier1_permanent', 'tier2_dynamic'}
+    sessions: dict[str, list[dict[str, Any]]] = {}
+    for row in session_rows:
+        trace_id = row.get('trace_id')
+        session_id = row.get('session_id')
+        key = str(trace_id if trace_id not in (None, '', 'None') else session_id)
+        sessions.setdefault(key, []).append(row)
+
+    for session_key in sessions:
+        sessions[session_key].sort(
+            key=lambda row: (
+                int(row.get('turn_id') or 0),
+                int(row.get('order_index') or 0),
+                int(row.get('query_num') or 0),
+            )
+        )
+
+    def _mean(values: list[float]) -> float:
+        return sum(values) / len(values) if values else 0.0
+
+    session_local_hit_rates: list[float] = []
+    session_cloud_hit_rates: list[float] = []
+    session_lengths: list[float] = []
+    session_recall: list[float] = []
+    session_mrr: list[float] = []
+    session_ndcg: list[float] = []
+
+    turn1_rows: list[dict[str, Any]] = []
+    later_turn_rows: list[dict[str, Any]] = []
+
+    for session_rows_for_key in sessions.values():
+        session_lengths.append(float(len(session_rows_for_key)))
+        local_hits = sum(
+            1 for row in session_rows_for_key if row.get('source') in local_sources
+        )
+        cloud_hits = sum(
+            1 for row in session_rows_for_key if row.get('source') == 'tier3_cloud'
+        )
+        session_local_hit_rates.append(local_hits / len(session_rows_for_key))
+        session_cloud_hit_rates.append(cloud_hits / len(session_rows_for_key))
+
+        labeled = [
+            row for row in session_rows_for_key if row.get('recall_at_k') is not None
+        ]
+        if labeled:
+            session_recall.append(
+                _mean([float(row['recall_at_k']) for row in labeled])
+            )
+            session_mrr.append(
+                _mean([float(row['mrr_at_k']) for row in labeled])
+            )
+            session_ndcg.append(
+                _mean([float(row['ndcg_at_k']) for row in labeled])
+            )
+
+        for row in session_rows_for_key:
+            turn_id = int(row.get('turn_id') or 0)
+            if turn_id <= 1:
+                turn1_rows.append(row)
+            else:
+                later_turn_rows.append(row)
+
+    def _local_hit_rate(rows_subset: list[dict[str, Any]]) -> float:
+        if not rows_subset:
+            return 0.0
+        local_hits = sum(1 for row in rows_subset if row.get('source') in local_sources)
+        return local_hits / len(rows_subset)
+
+    summary: dict[str, float] = {
+        'session_count': float(len(sessions)),
+        'ordered_session_queries': float(len(session_rows)),
+        'mean_turns_per_session': _mean(session_lengths),
+        'mean_session_local_hit_rate': _mean(session_local_hit_rates),
+        'mean_session_cloud_hit_rate': _mean(session_cloud_hit_rates),
+        'turn1_local_hit_rate': _local_hit_rate(turn1_rows),
+        'later_turn_local_hit_rate': _local_hit_rate(later_turn_rows),
+    }
+
+    if session_recall:
+        summary['mean_session_recall_at_k'] = _mean(session_recall)
+    if session_mrr:
+        summary['mean_session_mrr_at_k'] = _mean(session_mrr)
+    if session_ndcg:
+        summary['mean_session_ndcg_at_k'] = _mean(session_ndcg)
+
+    return summary

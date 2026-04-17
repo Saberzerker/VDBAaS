@@ -22,22 +22,16 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 load_dotenv(PROJECT_ROOT / ".env")
 
+from benchmark.workload_utils import derive_collection_name, resolve_workload_dir
+from src.qdrant_ids import to_qdrant_point_id
+
 # Configuration
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
-QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "pubmed_qa_full")
+DEFAULT_QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "pubmed_qa_full")
 DEFAULT_BATCH_SIZE = 100
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-EMBEDDING_DIM = 384
-
-
-def _normalize_point_id(raw_id):
-    value = str(raw_id)
-    if value.isdigit():
-        return int(value)
-    raise ValueError(
-        f"Point id {raw_id!r} is not numeric. This minimal path supports numeric corpus ids only."
-    )
+EMBEDDING_MODEL = "intfloat/e5-base-v2"
+EMBEDDING_DIM = 768
 
 
 def _load_pubmedqa_records():
@@ -52,6 +46,7 @@ def _load_pubmedqa_records():
                 "point_id": index,
                 "text": full_text,
                 "payload": {
+                    "doc_id": str(index),
                     "question": question,
                     "context_snippet": context[:200],
                     "source": "pubmed_qa",
@@ -79,9 +74,10 @@ def _load_jsonl_records(path: Path):
             title = str(record.get("title", ""))
             records.append(
                 {
-                    "point_id": _normalize_point_id(doc_id),
+                    "point_id": to_qdrant_point_id(doc_id),
                     "text": str(text),
                     "payload": {
+                        "doc_id": str(doc_id),
                         "title": title,
                         "text_preview": str(text)[:200],
                         "source": str(record.get("source", "jsonl_corpus")),
@@ -97,42 +93,83 @@ def _load_records(corpus_jsonl: str | None):
     return _load_pubmedqa_records()
 
 
-def _ensure_collection(client: QdrantClient, recreate: bool):
+def _ensure_collection(client: QdrantClient, collection_name: str, recreate: bool):
     try:
-        client.get_collection(QDRANT_COLLECTION)
+        client.get_collection(collection_name)
         print("[QDRANT] Collection exists")
         if recreate:
-            client.delete_collection(QDRANT_COLLECTION)
+            client.delete_collection(collection_name)
             print("[QDRANT] Deleted existing collection")
             client.create_collection(
-                collection_name=QDRANT_COLLECTION,
-                vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
+                collection_name=collection_name,
+                vectors_config=VectorParams(
+                    size=EMBEDDING_DIM, distance=Distance.COSINE
+                ),
             )
             print("[QDRANT] Recreated collection")
     except Exception:
         print("[QDRANT] Creating collection...")
         client.create_collection(
-            collection_name=QDRANT_COLLECTION,
+            collection_name=collection_name,
             vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
         )
         print("[QDRANT] Created collection")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Seed Qdrant Cloud for hybrid benchmarking.")
-    parser.add_argument("--corpus-jsonl", type=str, help="Optional JSONL corpus file with doc_id and text fields.")
-    parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompts.")
-    parser.add_argument("--recreate", action="store_true", help="Delete and recreate the collection before upload.")
+    parser = argparse.ArgumentParser(
+        description="Seed Qdrant Cloud for hybrid benchmarking."
+    )
+    parser.add_argument(
+        "--corpus-jsonl",
+        type=str,
+        help="Optional JSONL corpus file with doc_id and text fields.",
+    )
+    parser.add_argument(
+        "--workload-dir",
+        type=str,
+        help="Optional workload directory containing corpus.jsonl.",
+    )
+    parser.add_argument(
+        "--collection-name", type=str, help="Optional Qdrant collection override."
+    )
+    parser.add_argument(
+        "--yes", action="store_true", help="Skip interactive confirmation prompts."
+    )
+    parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="Delete and recreate the collection before upload.",
+    )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     args = parser.parse_args()
+
+    resolved_workload_dir = resolve_workload_dir(
+        corpus_jsonl=args.corpus_jsonl,
+        workload_dir=args.workload_dir,
+    )
+
+    corpus_jsonl = args.corpus_jsonl
+    if not corpus_jsonl and resolved_workload_dir:
+        candidate = resolved_workload_dir / "corpus.jsonl"
+        if not candidate.exists():
+            raise FileNotFoundError(f"Workload corpus not found: {candidate}")
+        corpus_jsonl = str(candidate)
+
+    if args.collection_name:
+        collection_name = args.collection_name
+    elif resolved_workload_dir:
+        collection_name = derive_collection_name(resolved_workload_dir)
+    else:
+        collection_name = DEFAULT_QDRANT_COLLECTION
 
     print("=" * 70)
     print("SEEDING QDRANT CLOUD")
     print("=" * 70)
     print(f"Target: {QDRANT_URL}")
-    print(f"Collection: {QDRANT_COLLECTION}")
+    print(f"Collection: {collection_name}")
     print(f"Batch size: {args.batch_size}")
-    print(f"Source: {args.corpus_jsonl or 'pubmed_qa/pqa_labeled'}")
+    print(f"Source: {corpus_jsonl or 'pubmed_qa/pqa_labeled'}")
     print("=" * 70)
 
     if not args.yes:
@@ -145,11 +182,11 @@ def main():
     client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=60)
     print("[QDRANT] Connected")
 
-    print(f"\n[2/6] Checking collection '{QDRANT_COLLECTION}'...")
-    _ensure_collection(client, recreate=args.recreate)
+    print(f"\n[2/6] Checking collection '{collection_name}'...")
+    _ensure_collection(client, collection_name=collection_name, recreate=args.recreate)
 
     print("\n[3/6] Loading corpus...")
-    records = _load_records(args.corpus_jsonl)
+    records = _load_records(corpus_jsonl)
     total_docs = len(records)
     print(f"[DATA] Loaded {total_docs:,} documents")
 
@@ -164,9 +201,10 @@ def main():
     for start_idx in tqdm(range(0, total_docs, args.batch_size), desc="Uploading"):
         batch = records[start_idx : start_idx + args.batch_size]
         embeddings = embedder.encode(
-            [record["text"] for record in batch],
+            [f"passage: {record['text']}" for record in batch],
             batch_size=min(32, args.batch_size),
             convert_to_numpy=True,
+            normalize_embeddings=True,
             show_progress_bar=False,
         )
         for record, embedding in zip(batch, embeddings):
@@ -178,19 +216,21 @@ def main():
                 )
             )
 
-        client.upsert(collection_name=QDRANT_COLLECTION, points=points)
+        client.upsert(collection_name=collection_name, points=points)
         uploaded += len(points)
         points = []
 
     if points:
-        client.upsert(collection_name=QDRANT_COLLECTION, points=points)
+        client.upsert(collection_name=collection_name, points=points)
         uploaded += len(points)
 
     print(f"[QDRANT] Uploaded {uploaded:,} vectors")
 
     print("\n[6/6] Verifying...")
-    info = client.get_collection(QDRANT_COLLECTION)
-    points_count = getattr(info, "vectors_count", None) or getattr(info, "points_count", 0)
+    info = client.get_collection(collection_name)
+    points_count = getattr(info, "vectors_count", None) or getattr(
+        info, "points_count", 0
+    )
     print(f"[QDRANT] Collection has {points_count:,} vectors")
 
     storage_mb = points_count * EMBEDDING_DIM * 4 / (1024**2)

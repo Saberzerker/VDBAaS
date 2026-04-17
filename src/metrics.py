@@ -142,6 +142,9 @@ class MetricsTracker:
             elif source == 'offline_fallback':
                 self.offline_fallbacks += 1
                 self.tier2_attempts += 1
+
+            elif source == 'local_only_empty':
+                self.tier2_attempts += 1
             
             # Record latency (retrieval only)
             self.total_retrieval_latency_ms += latency_ms

@@ -45,9 +45,9 @@ class LocalVDB:
             f"[LOCAL VDB] Dynamic: {self.get_dynamic_count()}/{self.storage.dynamic_capacity} vectors"
         )
 
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # TIER 1: PERMANENT LAYER (Kitchen)
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
     def search_permanent(
         self, query_vector: np.ndarray, k: int = 5
@@ -73,9 +73,9 @@ class LocalVDB:
             "layer": "permanent",
         }
 
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # TIER 2: DYNAMIC LAYER (Backpack)
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
     def search_dynamic(
         self, query_vector: np.ndarray, k: int = 5
@@ -105,6 +105,22 @@ class LocalVDB:
             logger.error(f"[LOCAL VDB] Insert failed: {e}")
             raise
 
+    def admit_dynamic(
+        self,
+        vector: np.ndarray,
+        vec_id: str,
+        metadata: Optional[Dict] = None,
+        *,
+        neighborhood_threshold: Optional[float] = None,
+    ) -> Dict[str, int]:
+        """Atomically dedupe, evict if needed, and admit one vector into Tier 2."""
+        return self.storage.admit_dynamic(
+            vector,
+            vec_id,
+            metadata,
+            neighborhood_threshold=neighborhood_threshold,
+        )
+
     def delete_dynamic(self, vec_id: str):
         """Delete vector from dynamic layer."""
         self.storage.delete_dynamic(vec_id)
@@ -121,19 +137,23 @@ class LocalVDB:
         """Does dynamic have space for n vectors?"""
         return self.storage.has_dynamic_space(n)
 
+    def has_dynamic_id(self, vec_id: str) -> bool:
+        """Return True when a dynamic resident with this ID is currently present."""
+        return self.storage.has_dynamic_id(vec_id)
+
     def get_dynamic_stats(self) -> Dict:
         """Get dynamic layer statistics."""
         return self.storage.get_dynamic_stats()
 
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # SMART OPERATIONS
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
     def exists_in_dynamic_neighborhood(
         self, query_vector: np.ndarray, threshold: float = 0.90
     ) -> bool:
         """
-        🔍 SMART CHECK: Does similar vector exist in dynamic?
+        ðŸ” SMART CHECK: Does similar vector exist in dynamic?
 
         This is THE KEY innovation!
 
@@ -172,9 +192,9 @@ class LocalVDB:
         """
         self.storage.update_dynamic_weight(vec_id, delta)
 
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # UNIFIED OPERATIONS
-    # ═══════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
     def search(
         self, query_vector: np.ndarray, k: int = 5

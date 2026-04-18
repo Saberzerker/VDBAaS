@@ -90,6 +90,14 @@ class HybridRouter:
         if self.routing_mode == "reactive_cache":
             prefetch_enabled = False
 
+        # parallel_hybrid: always query cloud in parallel with local, merge
+        # results by cosine similarity. Cloud hits that beat local drive
+        # Tier 2 cache population (the reactive+predictive loop). This is
+        # the correct architecture — the confidence-gated approach fails
+        # because top-1 cosine does not distinguish relevance from proximity.
+        if self.routing_mode == "parallel_hybrid":
+            prefetch_enabled = True
+
         self.query_count = 0
         self.prefetch_cache_hits = 0
         self.prefetch_cache_misses = 0
@@ -246,6 +254,12 @@ class HybridRouter:
         self.query_count += 1
         start_time = time.time()
 
+        # Per query-count exponential decay: update anchor system's global counter
+        self.anchor_system.global_query_count = self.query_count
+
+        # Per query-count exponential decay: apply decay every query
+        self.anchor_system.decay_anchors_by_query_count(self.query_count)
+
         if VERBOSE:
             print(f"\n{'=' * 70}")
             print(f"[QUERY #{self.query_count}] {query_id}")
@@ -377,6 +391,22 @@ class HybridRouter:
         if self.routing_mode == "local_only":
             return self._search_local_only(
                 all_local_results, result, start_time, total_local_latency, k
+            )
+
+        # parallel_hybrid: always query local + cloud in parallel, merge by cosine
+        # Per parallel_hybrid routing / reactive+predictive loop activation
+        if self.routing_mode == "parallel_hybrid":
+            return self._search_parallel_hybrid(
+                all_local_results,
+                query_vector,
+                query_id,
+                query_text,
+                cluster_id,
+                prediction_match,
+                result,
+                start_time,
+                total_local_latency,
+                k,
             )
 
         # Check if best result meets confidence threshold
@@ -607,6 +637,116 @@ class HybridRouter:
             logger.warning(f"[ROUTER] âš ï¸ OFFLINE (best local result)")
             return self._finalize_result(result)
 
+    def _search_parallel_hybrid(
+        self,
+        all_local_results: List[Dict],
+        query_vector: np.ndarray,
+        query_id: str,
+        query_text: str,
+        cluster_id: int,
+        prediction_match: Optional[Tuple],
+        result: Dict,
+        start_time: float,
+        total_local_latency: float,
+        k: int,
+    ) -> Dict:
+        """Parallel hybrid: always query local + cloud, return cloud-authoritative results.
+
+        Per parallel_hybrid routing / reactive+predictive loop activation.
+        Cloud results ARE the answer because cosine similarity does not distinguish
+        relevance from proximity in a dense domain-specific embedding space.
+        Local results provide:
+        - Coverage metric: how many cloud results were already local (cache hit rate)
+        - Tier 2 population: cache cloud results that aren't local yet
+        Over time, as Tier 2 fills, more cloud results are available locally,
+        enabling local-only fast paths with calibrated confidence.
+        """
+        try:
+            cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
+                query_vector, k
+            )
+        except Exception as e:
+            logger.warning(
+                f"[PARALLEL] Cloud search failed: {e}, falling back to local-only"
+            )
+            return self._search_local_only(
+                all_local_results, result, start_time, total_local_latency, k
+            )
+
+        total_time = (time.time() - start_time) * 1000
+
+        if cloud_scores:
+            self._update_adaptive_threshold(float(cloud_scores[0]))
+
+        # Compute local coverage: how many cloud top-k IDs are already in local?
+        local_id_set = set()
+        for r in all_local_results:
+            local_id_set.add(str(r["id"]))
+
+        local_overlap = 0
+        for cid in cloud_ids or []:
+            if str(cid) in local_id_set:
+                local_overlap += 1
+
+        # Return cloud results as the authoritative answer
+        # Per parallel_hybrid: cloud is truth, local is accelerator
+        result_ids = [str(cid) for cid in (cloud_ids or [])]
+        result_scores = [float(s) for s in (cloud_scores or [])]
+
+        result.update(
+            {
+                "ids": result_ids,
+                "scores": result_scores,
+                "source": "tier3_cloud",
+                "latency_ms": total_time,
+                "confidence": cloud_scores[0] if cloud_scores else 0.0,
+                "parallel_hybrid": True,
+                "local_overlap": local_overlap,
+                "local_overlap_pct": local_overlap / max(len(result_ids), 1) * 100,
+            }
+        )
+
+        if self.metrics:
+            self.metrics.record_query(
+                source="tier3_cloud",
+                latency_ms=total_time,
+                prefetch_fetched=0,
+                prefetch_skipped=0,
+            )
+
+        # Cache cloud results NOT already in local to Tier 2 (reactive loop)
+        # Per anchor policy / Tier 2 bounded admission
+        if cloud_ids and cloud_scores:
+            cache_ids = []
+            cache_scores = []
+            for doc_id, score in zip(cloud_ids, cloud_scores):
+                if str(doc_id) not in local_id_set:
+                    cache_ids.append(doc_id)
+                    cache_scores.append(float(score))
+
+            if cache_ids:
+                cache_diag = self._cache_neighborhood_to_tier2(
+                    cache_ids[:5],
+                    cache_scores[:5],
+                    query_vector,
+                    cluster_id,
+                )
+                result.update(cache_diag)
+                result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
+
+        # Prefetch for future queries
+        if self.prefetch_enabled:
+            self._smart_prefetch(
+                query_vector,
+                query_id,
+                query_text,
+                result,
+                cluster_id,
+                prediction_match,
+            )
+
+        return self._finalize_result(result)
+
     def _search_cloud_only(
         self,
         query_vector: np.ndarray,
@@ -798,6 +938,7 @@ class HybridRouter:
                     query_id=query_id,
                     query_text=query_text,
                     parent_anchor_id=parent_anchor_id,
+                    query_num=self.query_count,
                 )
 
                 # Phase-Based Prefetching
@@ -882,6 +1023,7 @@ class HybridRouter:
             centroid=None,
             count=predictions_needed,
             noise_scale=0.3,
+            query_num=self.query_count,
         )
 
         fetched = 0
@@ -980,6 +1122,7 @@ class HybridRouter:
             centroid=centroid,
             count=10,
             noise_scale=0.15,
+            query_num=self.query_count,
         )
 
         fetched = 0

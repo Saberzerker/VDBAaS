@@ -1,27 +1,28 @@
 # src/anchor_system.py
 """
-Anchor System - Momentum-Based Trajectory Prediction
+Anchor System - Velocity-Based Trajectory Prediction with Query-Count Decay
 
-Think of anchors as "pins on a map" of your journey through cookie land.
+Core innovations (v2):
+1. Kalman velocity vector: v_t = alpha*(a_t - a_{t-1}) + (1-alpha)*v_{t-1}
+   Prediction: a_t + v_t * Delta_t
+   Based on: Kalman filter for trajectory prediction, Kalman 1960.
+   Applied to semantic space: anchor "velocity" captures drift in query intent.
 
-How it works:
-1. Each query creates an anchor (pin)
-2. Anchors remember: "what did user ask after this?"
-3. Strong anchors (many hits) = reliable paths
-4. Weak anchors (no hits) = dead ends, decay over time
+2. Query-count exponential decay: strength *= lambda^Delta_q
+   Replaces wall-clock idle decay with query-count-based decay.
+   Ensures decay is session-proportional, not clock-proportional.
 
-NO machine learning. Just:
-- Weighted vectors (momentum toward proven paths)
-- Graph structure (parent-child relationships)
-- Reinforcement learning (hits strengthen, misses weaken)
+3. Advection-based cache reshaping: prediction = a_t + v_t * Delta_t
+   Cache "flows" toward predicted query regions, analogous to
+   partial differential equation advection: d_phi/dt + v . grad(phi) = 0
 
-Author: Saberzerker
-Date: 2025-11-17 00:35 UTC
+Author: Saberzerker (v2: Kalman velocity + query-count decay + advection)
+Date: 2026-04-18
 """
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
@@ -45,25 +46,38 @@ STRONG_ANCHOR_HIT_RATE = 0.25
 PERMANENT_ANCHOR_MIN_ATTEMPTS = 50
 PERMANENT_ANCHOR_HIT_RATE = 0.40
 
+# Per Kalman velocity vector
+VELOCITY_ALPHA = 0.4  # EMA smoothing for velocity update
+VELOCITY_MIN_NORM = 1e-6  # Below this, velocity is treated as zero
+
+# Per query-count exponential decay
+# lambda^Delta_q: lambda=0.95 means 5% decay per query gap
+# After 14 queries idle: 0.95^14 = 0.49 (halved)
+# After 45 queries idle: 0.95^45 = 0.10 (near-dead)
+DECAY_LAMBDA_WEAK = 0.95
+DECAY_LAMBDA_MEDIUM = 0.98
+DECAY_LAMBDA_STRONG = 0.995
+DECAY_LAMBDA_PERMANENT = 1.0  # Permanent anchors never decay
+DECAY_STRENGTH_FLOOR = 0.1  # Remove anchors below this
+
 
 class AnchorType(Enum):
-    """Anchor strength types (like star ratings ⭐)."""
-
-    WEAK = "weak"  # 0-25 strength (⭐)
-    MEDIUM = "medium"  # 25-60 strength (⭐⭐⭐)
-    STRONG = "strong"  # 60-90 strength (⭐⭐⭐⭐⭐)
-    PERMANENT = "permanent"  # 90+ strength (⭐⭐⭐⭐⭐⭐⭐⭐⭐⭐)
+    WEAK = "weak"
+    MEDIUM = "medium"
+    STRONG = "strong"
+    PERMANENT = "permanent"
 
 
 @dataclass
 class Anchor:
     """
-    An anchor is a "pin" in semantic space.
+    An anchor is a "pin" in semantic space with Kalman velocity.
 
-    Represents a query and tracks:
-    - Where user went AFTER this query
-    - How often predictions were correct
-    - Relationship to other anchors (parent/children)
+    Tracks:
+    - Where user went AFTER this query (children)
+    - How often predictions were correct (hits/misses)
+    - Velocity vector: Kalman-style EMA of positional deltas
+    - Query-count-based decay: strength *= lambda^Delta_q
     """
 
     id: int
@@ -81,6 +95,12 @@ class Anchor:
     predictions: List[np.ndarray]
     metadata: Dict
 
+    # Per Kalman velocity vector / trajectory prediction
+    velocity: Optional[np.ndarray] = None
+    prev_vector: Optional[np.ndarray] = None
+    # Per query-count exponential decay
+    last_access_query_num: int = 0
+
 
 @dataclass
 class PendingPrediction:
@@ -95,26 +115,26 @@ class PendingPrediction:
 
 class AnchorSystem:
     """
-    Manages anchor graph and generates trajectory predictions.
+    Manages anchor graph with Kalman velocity and query-count decay.
 
     Key operations:
-    1. create_anchor() - Add new pin to map
-    2. generate_predictions() - Predict where user goes next
+    1. create_anchor() - Add new pin, update parent velocity
+    2. generate_predictions() - Velocity-based (advection) prediction
     3. check_prediction_match() - Did we predict correctly?
     4. strengthen_anchor() - Reward correct predictions
-    5. decay_weak_anchors() - Remove dead ends
+    5. decay_anchors_by_query_count() - Query-count exponential decay
     """
 
     def __init__(self):
-        """Initialize anchor system."""
-        self.anchors = {}  # {anchor_id: Anchor}
+        self.anchors: Dict[int, Anchor] = {}
         self.anchor_counter = 0
-
-        # Active predictions for matching
-        self.active_predictions = {}  # {prediction_id: PendingPrediction}
+        self.active_predictions: Dict[int, PendingPrediction] = {}
         self.prediction_counter = 0
+        self.global_query_count = 0
 
-        logger.info("[ANCHORS] Initialized anchor system")
+        logger.info(
+            "[ANCHORS] Initialized anchor system (v2: Kalman velocity + query-count decay)"
+        )
 
     # ═══════════════════════════════════════════════════════════
     # ANCHOR CREATION
@@ -126,18 +146,14 @@ class AnchorSystem:
         query_id: str,
         query_text: str = "",
         parent_anchor_id: Optional[int] = None,
+        query_num: int = 0,
     ) -> int:
         """
-        Create new anchor (pin on map).
+        Create new anchor and update parent velocity.
 
-        Args:
-            query_vector: Query embedding
-            query_id: Unique query identifier
-            query_text: Original query text
-            parent_anchor_id: If query was predicted, ID of anchor that predicted it
-
-        Returns:
-            anchor_id: New anchor's ID
+        Per Kalman velocity: when a child anchor is created under a parent,
+        the parent's velocity is updated: v_parent = alpha*(child - parent) + (1-alpha)*v_parent.
+        This captures the drift from parent to child in semantic space.
         """
         anchor_id = self.anchor_counter
         self.anchor_counter += 1
@@ -147,9 +163,7 @@ class AnchorSystem:
             vector=query_vector.copy(),
             query_id=query_id,
             query_text=query_text,
-            strength=(
-                0.0 if parent_anchor_id is None else 1.0
-            ),  # Child anchors start with 1.0
+            strength=0.0 if parent_anchor_id is None else 1.0,
             anchor_type=AnchorType.WEAK,
             created_at=time.time(),
             last_accessed=time.time(),
@@ -159,23 +173,51 @@ class AnchorSystem:
             children_ids=[],
             predictions=[],
             metadata={},
+            velocity=None,
+            prev_vector=None,
+            last_access_query_num=query_num,
         )
 
         self.anchors[anchor_id] = anchor
 
-        # Link to parent
+        # Per Kalman velocity vector: update parent velocity when child is created
         if parent_anchor_id is not None and parent_anchor_id in self.anchors:
-            self.anchors[parent_anchor_id].children_ids.append(anchor_id)
+            parent = self.anchors[parent_anchor_id]
+            parent.children_ids.append(anchor_id)
+            self._update_velocity(parent, query_vector)
             logger.debug(
-                f"[ANCHORS] Created Anchor #{anchor_id} (child of #{parent_anchor_id})"
+                f"[ANCHORS] Created Anchor #{anchor_id} (child of #{parent_anchor_id}), "
+                f"parent velocity updated"
             )
         else:
             logger.debug(f"[ANCHORS] Created Anchor #{anchor_id} (root)")
 
         return anchor_id
 
+    def _update_velocity(self, anchor: Anchor, new_position: np.ndarray) -> None:
+        """
+        Update anchor velocity using Kalman-style EMA.
+
+        Per Kalman velocity vector:
+          v_t = alpha * (a_new - a_current) + (1 - alpha) * v_{t-1}
+
+        The positional delta (a_new - a_current) is the instantaneous velocity
+        observation. The EMA smooths it like a Kalman filter's prediction step.
+        """
+        delta = new_position - anchor.vector
+
+        if anchor.velocity is None:
+            anchor.velocity = VELOCITY_ALPHA * delta
+        else:
+            anchor.velocity = (
+                VELOCITY_ALPHA * delta + (1 - VELOCITY_ALPHA) * anchor.velocity
+            )
+
+        # Store previous position for future velocity updates
+        anchor.prev_vector = anchor.vector.copy()
+
     # ═══════════════════════════════════════════════════════════
-    # PREDICTION GENERATION (THE MAGIC!)
+    # PREDICTION GENERATION (VELOCITY-BASED / ADVECTION)
     # ═══════════════════════════════════════════════════════════
 
     def generate_predictions(
@@ -184,23 +226,16 @@ class AnchorSystem:
         centroid: Optional[np.ndarray] = None,
         count: int = PREFETCH_K,
         noise_scale: float = 0.15,
+        query_num: int = 0,
     ) -> List[np.ndarray]:
         """
-        Generate trajectory predictions from anchor.
+        Generate velocity-based (advection) trajectory predictions.
 
-        Strategy:
-        - If centroid exists: Bias predictions TOWARD centroid (momentum)
-        - If no centroid: Random walk from anchor
-        - Noise: Controlled by noise_scale (exploration vs exploitation)
+        Per advection analogy: cache "flows" toward predicted query regions.
+          prediction = a_t + v_t * Delta_t
 
-        Args:
-            anchor_id: Anchor to generate from
-            centroid: Cluster centroid to guide trajectory
-            count: Number of predictions
-            noise_scale: Amount of random exploration (0.0-0.5)
-
-        Returns:
-            List of prediction vectors
+        If anchor has no velocity yet, falls back to centroid-guided
+        momentum (backward-compatible).
         """
         if anchor_id not in self.anchors:
             logger.warning(f"[ANCHORS] Anchor #{anchor_id} not found")
@@ -211,75 +246,83 @@ class AnchorSystem:
 
         predictions = []
 
-        if centroid is not None:
-            # TRAJECTORY-GUIDED (toward cluster centroid)
-            # This implements MOMENTUM!
+        # Per Kalman velocity: use velocity if available
+        has_velocity = (
+            anchor.velocity is not None
+            and np.linalg.norm(anchor.velocity) > VELOCITY_MIN_NORM
+        )
 
-            # Calculate success rate for this anchor
-            total_predictions = anchor.hits + anchor.misses
-            success_rate = anchor.hits / max(total_predictions, 1)
-
-            # High success → High momentum (stay close to path)
-            # Low success → Low momentum (explore more)
-            momentum = 0.5 + (0.4 * success_rate)  # Range: 0.5 to 0.9
+        if has_velocity:
+            # VELOCITY-BASED (ADVECTION) PREDICTION
+            # prediction = a_t + v_t * Delta_t
+            # Delta_t varies per prediction to spread them along the trajectory
+            vel_norm = np.linalg.norm(anchor.velocity)
+            vel_dir = anchor.velocity / vel_norm
 
             for i in range(count):
-                # Interpolate between anchor and centroid
-                alpha = (i + 1) / (count + 1)  # 0.16, 0.33, 0.5, 0.66, 0.83
+                delta_t = (i + 1) / (count + 1)  # 0.16, 0.33, 0.5, 0.66, 0.83
 
-                # Momentum-based prediction
-                pred = momentum * centroid + (1 - momentum) * anchor_vec
+                # Scale velocity magnitude by delta_t
+                pred = anchor_vec + vel_dir * vel_norm * delta_t
 
-                # Add adaptive noise
-                noise = np.random.normal(0, noise_scale, pred.shape)
+                # Add controlled noise for exploration
+                noise = np.random.normal(0, noise_scale * 0.5, pred.shape)
                 pred = pred + noise
 
-                # Normalize
-                pred = pred / np.linalg.norm(pred)
+                # Normalize to unit sphere
+                norm = np.linalg.norm(pred)
+                if norm > 0:
+                    pred = pred / norm
 
                 predictions.append(pred)
 
             logger.debug(
-                f"[PREDICTIONS] Generated {count} trajectory predictions "
-                f"(momentum={momentum:.2f})"
+                f"[PREDICTIONS] Generated {count} velocity predictions "
+                f"(vel_norm={vel_norm:.4f})"
+            )
+
+        elif centroid is not None:
+            # FALLBACK: Centroid-guided momentum (legacy)
+            total_predictions = anchor.hits + anchor.misses
+            success_rate = anchor.hits / max(total_predictions, 1)
+            momentum = 0.5 + (0.4 * success_rate)
+
+            for i in range(count):
+                pred = momentum * centroid + (1 - momentum) * anchor_vec
+                noise = np.random.normal(0, noise_scale, pred.shape)
+                pred = pred + noise
+                norm = np.linalg.norm(pred)
+                if norm > 0:
+                    pred = pred / norm
+                predictions.append(pred)
+
+            logger.debug(
+                f"[PREDICTIONS] Generated {count} centroid predictions (momentum={momentum:.2f})"
             )
 
         else:
-            # RANDOM WALK (no guidance yet)
+            # RANDOM WALK (no velocity, no centroid)
             for i in range(count):
-                # Random perturbation around anchor
                 noise = np.random.normal(0, noise_scale * 2, anchor_vec.shape)
                 pred = anchor_vec + noise
-                pred = pred / np.linalg.norm(pred)
-
+                norm = np.linalg.norm(pred)
+                if norm > 0:
+                    pred = pred / norm
                 predictions.append(pred)
 
             logger.debug(f"[PREDICTIONS] Generated {count} random walk predictions")
 
-        # Store predictions in anchor
         anchor.predictions = predictions
-
         return predictions
 
     def generate_trajectory_prediction(
         self, query_vector: np.ndarray, target_vector: np.ndarray, momentum: float = 0.9
     ) -> np.ndarray:
-        """
-        Generate single prediction along trajectory.
-
-        Simple momentum formula:
-          prediction = momentum * target + (1 - momentum) * query
-
-        Args:
-            query_vector: Current query
-            target_vector: Proven path target (strong anchor)
-            momentum: How much to trust proven path (0.0-1.0)
-
-        Returns:
-            Prediction vector
-        """
+        """Generate single prediction along trajectory (legacy interface)."""
         pred = momentum * target_vector + (1 - momentum) * query_vector
-        pred = pred / np.linalg.norm(pred)
+        norm = np.linalg.norm(pred)
+        if norm > 0:
+            pred = pred / norm
         return pred
 
     def register_prediction(
@@ -289,11 +332,7 @@ class AnchorSystem:
         created_query_num: int,
         horizon_queries: int = PREDICTION_HORIZON_QUERIES,
     ):
-        """
-        Register prediction for future matching.
-
-        When user asks next query, we check if it matches any active predictions.
-        """
+        """Register prediction for future matching."""
         pred_id = self.prediction_counter
         self.prediction_counter += 1
 
@@ -310,25 +349,16 @@ class AnchorSystem:
         )
 
     # ═══════════════════════════════════════════════════════════
-    # PREDICTION MATCHING (THE LEARNING!)
+    # PREDICTION MATCHING
     # ═══════════════════════════════════════════════════════════
 
     def check_prediction_match(
-        self, query_vector: np.ndarray, query_id: str, query_number: Optional[int] = None
+        self,
+        query_vector: np.ndarray,
+        query_id: str,
+        query_number: Optional[int] = None,
     ) -> Optional[Tuple[int, int, float]]:
-        """
-        Check if query matches any active predictions.
-
-        This is where LEARNING happens!
-
-        Args:
-            query_vector: New query
-            query_id: Query identifier
-
-        Returns:
-            (prediction_id, source_anchor_id, similarity) if match found
-            None if no match
-        """
+        """Check if query matches any active predictions."""
         if not self.active_predictions:
             return None
 
@@ -341,7 +371,6 @@ class AnchorSystem:
             if query_number is not None and pending.expiry_query_num < query_number:
                 continue
 
-            # Calculate similarity
             similarity = self._cosine_similarity(query_vector, pending.vector)
 
             if similarity > best_similarity:
@@ -350,28 +379,18 @@ class AnchorSystem:
                 best_anchor_id = pending.anchor_id
                 best_match = pred_id
 
-        # Check threshold
         if best_similarity >= PREDICTION_SIMILARITY_THRESHOLD:
-            # MATCH!
             logger.info(
-                f"[MATCH] 🎯 Query matched prediction #{best_pred_id} "
+                f"[MATCH] Query matched prediction #{best_pred_id} "
                 f"from Anchor #{best_anchor_id} (sim={best_similarity:.3f})"
             )
-
-            # Remove matched prediction (it's been used)
             del self.active_predictions[best_pred_id]
-
             return best_pred_id, best_anchor_id, best_similarity
 
         return None
 
     def expire_predictions(self, current_query_num: int) -> List[int]:
-        """
-        Expire stale predictions and assign at most one miss per source anchor.
-
-        Returns:
-            List of source anchor ids that were penalized for expiry.
-        """
+        """Expire stale predictions and assign at most one miss per source anchor."""
         expired_ids = [
             pred_id
             for pred_id, pending in self.active_predictions.items()
@@ -406,74 +425,54 @@ class AnchorSystem:
     # ═══════════════════════════════════════════════════════════
 
     def strengthen_anchor(self, anchor_id: int, reward: float = 1.0):
-        """
-        Strengthen anchor after correct prediction.
-
-        Like adding stars ⭐ to a restaurant.
-
-        Args:
-            anchor_id: Anchor that made correct prediction
-            reward: Strength increase (default 1.0)
-        """
+        """Strengthen anchor after correct prediction."""
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
 
-        # Increase strength
         old_strength = anchor.strength
         anchor.strength += reward
         anchor.hits += 1
         anchor.last_accessed = time.time()
 
-        # Update type based on strength
         old_type = anchor.anchor_type
         anchor.anchor_type = self._determine_anchor_type(anchor)
 
-        # Propagate to parent (they deserve credit too!)
+        # Propagate to parent
         if anchor.parent_id is not None and anchor.parent_id in self.anchors:
             parent = self.anchors[anchor.parent_id]
-            parent.strength += reward * 0.5  # Half credit
+            parent.strength += reward * 0.5
             parent.anchor_type = self._determine_anchor_type(parent)
 
         logger.info(
             f"[REINFORCE] Anchor #{anchor_id}: "
-            f"{old_strength:.1f} → {anchor.strength:.1f} "
-            f"({old_type.value} → {anchor.anchor_type.value})"
+            f"{old_strength:.1f} -> {anchor.strength:.1f} "
+            f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
     def weaken_anchor(self, anchor_id: int, penalty: float = 0.5):
-        """
-        Weaken anchor after incorrect prediction.
-
-        Like removing stars ⭐ from a restaurant.
-
-        Args:
-            anchor_id: Anchor that made wrong prediction
-            penalty: Strength decrease (default 0.5)
-        """
+        """Weaken anchor after incorrect prediction."""
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
 
-        # Decrease strength
         old_strength = anchor.strength
         anchor.strength = max(0.0, anchor.strength - penalty)
         anchor.misses += 1
 
-        # Update type
         old_type = anchor.anchor_type
         anchor.anchor_type = self._determine_anchor_type(anchor)
 
         logger.debug(
             f"[WEAKEN] Anchor #{anchor_id}: "
-            f"{old_strength:.1f} → {anchor.strength:.1f} "
-            f"({old_type.value} → {anchor.anchor_type.value})"
+            f"{old_strength:.1f} -> {anchor.strength:.1f} "
+            f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
     def _determine_anchor_type(self, anchor: Anchor) -> AnchorType:
-        """Determine anchor type from attempts and hit-rate, with a conservative permanent band."""
+        """Determine anchor type from attempts and hit-rate."""
         attempts = anchor.hits + anchor.misses
         hit_rate = (anchor.hits / attempts) if attempts > 0 else 0.0
 
@@ -489,48 +488,74 @@ class AnchorSystem:
         return AnchorType.WEAK
 
     # ═══════════════════════════════════════════════════════════
-    # DECAY & EVICTION
+    # DECAY & EVICTION (QUERY-COUNT EXPONENTIAL DECAY)
     # ═══════════════════════════════════════════════════════════
 
-    def decay_weak_anchors(self, decay_rate: float = 0.1):
+    def decay_anchors_by_query_count(self, current_query_num: int) -> int:
         """
-        Decay WEAK anchors over time (like stale cookies).
+        Decay anchors using query-count exponential decay.
 
-        Strong anchors decay slowly.
-        Weak anchors decay quickly.
-        Permanent anchors don't decay.
+        Per query-count exponential decay:
+          strength *= lambda^Delta_q
+        where Delta_q = current_query_num - anchor.last_access_query_num
+
+        This replaces wall-clock idle decay. Advantages:
+        - Session-proportional: decay rate matches query cadence
+        - No clock dependency: works correctly across sleep/wake cycles
+        - Deterministic: same number of queries = same decay, regardless of time
+
+        Lambda values per type:
+        - WEAK:      0.95  (5% per query gap, halved after 14 queries)
+        - MEDIUM:    0.98  (2% per query gap)
+        - STRONG:    0.995 (0.5% per query gap)
+        - PERMANENT: 1.0   (no decay)
         """
-        current_time = time.time()
         to_remove = []
 
         for anchor_id, anchor in self.anchors.items():
-            idle_time = current_time - anchor.last_accessed
+            delta_q = current_query_num - anchor.last_access_query_num
+            if delta_q <= 0:
+                continue
 
-            # Decay based on type
-            if anchor.anchor_type == AnchorType.WEAK:
-                if idle_time > 3600:  # 1 hour idle
-                    anchor.strength *= 1 - decay_rate
-
-                    if anchor.strength < 0.1:
-                        to_remove.append(anchor_id)
-
-            elif anchor.anchor_type == AnchorType.MEDIUM:
-                if idle_time > 21600:  # 6 hours idle
-                    anchor.strength *= 1 - decay_rate * 0.5
-
+            # Select lambda per anchor type
+            if anchor.anchor_type == AnchorType.PERMANENT:
+                continue  # No decay
             elif anchor.anchor_type == AnchorType.STRONG:
-                if idle_time > 86400:  # 24 hours idle
-                    anchor.strength *= 1 - decay_rate * 0.2
+                lam = DECAY_LAMBDA_STRONG
+            elif anchor.anchor_type == AnchorType.MEDIUM:
+                lam = DECAY_LAMBDA_MEDIUM
+            else:
+                lam = DECAY_LAMBDA_WEAK
 
-            # PERMANENT never decays
+            # Per query-count exponential decay: strength *= lambda^Delta_q
+            decay_factor = lam**delta_q
+            anchor.strength *= decay_factor
 
-        # Remove dead anchors
+            # Update access query num so we don't re-decay the same gap
+            anchor.last_access_query_num = current_query_num
+
+            if anchor.strength < DECAY_STRENGTH_FLOOR:
+                to_remove.append(anchor_id)
+
         for anchor_id in to_remove:
             del self.anchors[anchor_id]
-            logger.debug(f"[DECAY] Removed Anchor #{anchor_id} (too weak)")
+            logger.debug(
+                f"[DECAY] Removed Anchor #{anchor_id} (strength < {DECAY_STRENGTH_FLOOR})"
+            )
 
         if to_remove:
-            logger.info(f"[DECAY] Removed {len(to_remove)} weak anchors")
+            logger.info(
+                f"[DECAY] Removed {len(to_remove)} decayed anchors (query-count decay)"
+            )
+
+        return len(to_remove)
+
+    def decay_weak_anchors(self, decay_rate: float = 0.1):
+        """
+        Legacy wall-clock decay. Now delegates to query-count decay
+        using the global query counter.
+        """
+        self.decay_anchors_by_query_count(self.global_query_count)
 
     # ═══════════════════════════════════════════════════════════
     # QUERIES
@@ -557,20 +582,25 @@ class AnchorSystem:
                 "anchor_types": {},
                 "avg_strength": 0.0,
                 "prediction_accuracy": 0.0,
+                "anchors_with_velocity": 0,
             }
 
-        # Count by type
         type_counts = {"weak": 0, "medium": 0, "strong": 0, "permanent": 0}
-
         total_hits = 0
         total_predictions = 0
         total_strength = 0.0
+        anchors_with_velocity = 0
 
         for anchor in self.anchors.values():
             type_counts[anchor.anchor_type.value] += 1
             total_hits += anchor.hits
             total_predictions += anchor.hits + anchor.misses
             total_strength += anchor.strength
+            if (
+                anchor.velocity is not None
+                and np.linalg.norm(anchor.velocity) > VELOCITY_MIN_NORM
+            ):
+                anchors_with_velocity += 1
 
         prediction_accuracy = (
             total_hits / total_predictions * 100 if total_predictions > 0 else 0.0
@@ -586,19 +616,18 @@ class AnchorSystem:
             "prediction_attempts": total_predictions,
             "total_hits": total_hits,
             "total_misses": total_predictions - total_hits,
+            "anchors_with_velocity": anchors_with_velocity,
         }
 
     def get_anchor_graph(self) -> Dict:
-        """
-        Get anchor graph structure for visualization.
-
-        Returns:
-            Dict with nodes and edges for graph rendering
-        """
+        """Get anchor graph structure for visualization."""
         nodes = []
         edges = []
 
         for anchor in self.anchors.values():
+            vel_norm = 0.0
+            if anchor.velocity is not None:
+                vel_norm = float(np.linalg.norm(anchor.velocity))
             nodes.append(
                 {
                     "id": anchor.id,
@@ -607,10 +636,10 @@ class AnchorSystem:
                     "strength": anchor.strength,
                     "hits": anchor.hits,
                     "misses": anchor.misses,
+                    "velocity_norm": vel_norm,
                 }
             )
 
-            # Add edges to children
             for child_id in anchor.children_ids:
                 edges.append(
                     {"from": anchor.id, "to": child_id, "weight": anchor.strength}

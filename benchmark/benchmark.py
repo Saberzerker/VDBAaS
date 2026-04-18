@@ -775,6 +775,7 @@ Examples:
         "--variant",
         choices=[
             "full_hybrid",
+            "parallel_hybrid",
             "reactive_cache",
             "no_prefetch",
             "local_only",

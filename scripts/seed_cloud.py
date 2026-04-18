@@ -142,6 +142,11 @@ def main():
         help="Delete and recreate the collection before upload.",
     )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip batches whose point IDs already exist in the collection (resume mode).",
+    )
     args = parser.parse_args()
 
     resolved_workload_dir = resolve_workload_dir(
@@ -194,12 +199,34 @@ def main():
     embedder = SentenceTransformer(EMBEDDING_MODEL)
     print(f"[MODEL] Loaded {EMBEDDING_MODEL}")
 
+    existing_ids = set()
+    if args.skip_existing:
+        print("[RESUME] Scanning existing points in collection...")
+        offset = None
+        while True:
+            records_batch, offset = client.scroll(
+                collection_name=collection_name,
+                limit=1000,
+                offset=offset,
+                with_payload=False,
+                with_vectors=False,
+            )
+            for pt in records_batch:
+                existing_ids.add(pt.id)
+            if offset is None:
+                break
+        print(f"[RESUME] Found {len(existing_ids):,} existing points -- will skip them")
+
     print(f"\n[5/6] Processing and uploading {total_docs:,} documents...")
     points = []
     uploaded = 0
+    skipped = 0
 
     for start_idx in tqdm(range(0, total_docs, args.batch_size), desc="Uploading"):
         batch = records[start_idx : start_idx + args.batch_size]
+        if args.skip_existing and all(r["point_id"] in existing_ids for r in batch):
+            skipped += len(batch)
+            continue
         embeddings = embedder.encode(
             [f"passage: {record['text']}" for record in batch],
             batch_size=min(32, args.batch_size),
@@ -224,7 +251,7 @@ def main():
         client.upsert(collection_name=collection_name, points=points)
         uploaded += len(points)
 
-    print(f"[QDRANT] Uploaded {uploaded:,} vectors")
+    print(f"[QDRANT] Uploaded {uploaded:,} vectors ({skipped:,} skipped as existing)")
 
     print("\n[6/6] Verifying...")
     info = client.get_collection(collection_name)

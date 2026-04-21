@@ -49,13 +49,13 @@ class Config:
     # ═══════════════════════════════════════════════════════════
 
     # TIER 1: Permanent Layer (Kitchen - Privacy Layer)
-    PERMANENT_LAYER_CAPACITY = 300  # Read-only, pre-seeded, never evicted
+    PERMANENT_LAYER_CAPACITY = 2000  # Scaled for 171K-doc datasets (~1.2% of corpus)
 
-    # TIER 2: Dynamic Layer (Backpack - Learning Engine, FIXED SIZE!)
-    DYNAMIC_LAYER_CAPACITY = 700  # Learning space, NEVER grows beyond this!
+    # TIER 2: Dynamic Layer (Learning Engine, FIXED SIZE!)
+    DYNAMIC_LAYER_CAPACITY = 3000  # Scaled for 171K-doc datasets (~1.7% of corpus)
 
     # Hot partition (in-memory portion of dynamic)
-    HOT_PARTITION_RAM_LIMIT = 350  # Half of dynamic in RAM for speed
+    HOT_PARTITION_RAM_LIMIT = 1500  # Half of dynamic in RAM for speed
 
     # TIER 3: Cloud VDB (Bakery - Canonical Truth)
     # No capacity limit (cloud has unlimited storage)
@@ -104,9 +104,13 @@ class Config:
 
     # Neighborhood checking thresholds (SMART CHECK!)
     # These determine when to SKIP fetching (because we already have it)
-    NEIGHBORHOOD_THRESHOLD_COLD = 0.85  # Cold start (less strict)
-    NEIGHBORHOOD_THRESHOLD_WARMUP = 0.90  # Warmup (moderate)
-    NEIGHBORHOOD_THRESHOLD_STEADY = 0.92  # Steady state (very strict)
+    # Per §19.2 D1: raised from 0.85/0.90/0.92 to 0.98 across all phases.
+    # 0.98 = near-exact duplicate only. QVCache (PVLDB 2026) proves global
+    # thresholds cause up to 16% recall loss; 0.90 was blocking distinct
+    # documents in homogeneous workloads (TREC-COVID: 230/230 duplicate skips).
+    NEIGHBORHOOD_THRESHOLD_COLD = 0.98  # Cold start — only block exact dupes
+    NEIGHBORHOOD_THRESHOLD_WARMUP = 0.98  # Warmup — only block exact dupes
+    NEIGHBORHOOD_THRESHOLD_STEADY = 0.98  # Steady state — only block exact dupes
 
     # Prediction generation noise
     NOISE_SCALE_COLD = 0.30  # High noise for exploration

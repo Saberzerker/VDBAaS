@@ -21,6 +21,7 @@ Date: 2025-11-30 (PARALLEL SEARCH OPTIMIZATION)
 """
 
 import numpy as np
+import os
 import time
 import logging
 from typing import Dict, List, Optional, Tuple
@@ -101,8 +102,21 @@ class HybridRouter:
         self.query_count = 0
         self.prefetch_cache_hits = 0
         self.prefetch_cache_misses = 0
+        self._predictions_matched = 0  # per §19.1: geometric prediction accuracy
+        self._tier2_serves = 0  # per §19.1: Tier 2 serve counter
         self._prefetch_futures: List[concurrent.futures.Future] = []
         self._prefetch_futures_lock = threading.Lock()
+        self._doc_texts: Dict[str, str] = {}  # Pre-loaded corpus texts for reranker
+        self._warm_seeded = False  # One-time Q1 warm-seed flag
+
+        # Per §19.2: threshold in raw logit space (stable across calibration regimes).
+        # Empirically: raw < 1.0 → local nDCG ≈ 0.31, cloud ≈ 0.70.
+        # raw > 3.0 → local nDCG ≈ 0.49 (acceptable for latency benefit).
+        # raw > 5.0 → local nDCG ≈ 0.50, 40% local, overall 0.675.
+        # raw > 8.0 → near-cloud-only, preserves nDCG ≈ 0.76.
+        # With P2 (speculative parallel): cloud fires speculatively, so
+        # cloud-fallback latency ≈ max(reranker, cloud) not reranker+cloud.
+        self.RERANKER_THRESHOLD = float(os.getenv("RERANKER_THRESHOLD", "8.0"))
 
         # Adaptive confidence threshold: calibrates local-confidence gate
         # against observed cloud quality so the router falls through to
@@ -197,6 +211,26 @@ class HybridRouter:
         result["dynamic_capacity"] = int(dynamic_stats["capacity"])
         result["dynamic_fill_rate_after"] = float(dynamic_stats.get("fill_rate", 0.0))
         return result
+
+    def set_doc_texts(self, doc_texts: Dict[str, str]) -> None:
+        """Pre-load corpus texts for cross-encoder re-ranking.
+
+        Called by benchmark init so reranking never needs cloud roundtrips.
+        Falls back to cloud payloads if doc_id not in this mapping.
+        """
+        self._doc_texts = doc_texts
+
+    def _get_doc_texts(self, doc_ids: List[str]) -> List[str]:
+        """Lookup doc texts for reranker. Returns empty list if any missing."""
+        texts = []
+        for doc_id in doc_ids:
+            text = self._doc_texts.get(str(doc_id))
+            if text is None:
+                # Per fallback: if pre-loaded corpus missing doc, abort reranking
+                # to avoid partial rerank (which would bias the gate).
+                return []
+            texts.append(text)
+        return texts
 
     def wait_for_background_prefetch(self, timeout_s: float = 30.0) -> None:
         """Wait for outstanding prefetch futures so benchmark state is stable."""
@@ -650,21 +684,201 @@ class HybridRouter:
         total_local_latency: float,
         k: int,
     ) -> Dict:
-        """Parallel hybrid: always query local + cloud, return cloud-authoritative results.
+        """Parallel hybrid with P2 speculative execution and reranker gating.
 
-        Per parallel_hybrid routing / reactive+predictive loop activation.
-        Cloud results ARE the answer because cosine similarity does not distinguish
-        relevance from proximity in a dense domain-specific embedding space.
-        Local results provide:
-        - Coverage metric: how many cloud results were already local (cache hit rate)
-        - Tier 2 population: cache cloud results that aren't local yet
-        Over time, as Tier 2 fills, more cloud results are available locally,
-        enabling local-only fast paths with calibrated confidence.
+        Based on: RaLMSpec [Zheng et al., ICML 2024] — race local+cloud,
+        cancel speculative on local success.
+
+        Architecture:
+        1. Search local (Tier 1 + Tier 2) — always fast (~3ms)
+        2. Fire cloud speculatively in parallel — ~200ms
+        3. Cross-encoder re-rank local top-10 — ~10ms on GPU
+        4. If local passes relevance gate: serve locally (~13ms total)
+           Cancel speculative cloud call (best-effort bandwidth save).
+        5. If local fails: await cloud result (already in-flight, ~0ms wait)
+           Cache to Tier 2 (reactive loop)
+        6. ALWAYS: create anchor + predict + prefetch (predictive loop)
         """
-        try:
-            cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
-                query_vector, k
+        local_id_set = set()
+        for r in all_local_results:
+            local_id_set.add(str(r["id"]))
+
+        dynamic_stats = self.local_vdb.get_dynamic_stats()
+        fill_rate = dynamic_stats["current_size"] / max(dynamic_stats["capacity"], 1)
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # P2: SPECULATIVE PARALLEL CLOUD
+        # Based on: RaLMSpec [Zheng et al., ICML 2024]
+        # ═══════════════════════════════════════════════════════════════════════
+        cloud_future = None
+        warm_seed_cloud_result = None
+
+        # Per warm-seed (THEORY.md §Q2): Q1 always seeds Tier 2 from cloud.
+        # Warm-seed cloud call is synchronous AND serves as speculative call for Q1.
+        warm_seeded_count = 0
+        if self.query_count == 1 and not self._warm_seeded:
+            try:
+                ws_cloud_ids, ws_cloud_scores, ws_latency = self.cloud_vdb.search(
+                    query_vector, k
+                )
+                warm_seed_cloud_result = (ws_cloud_ids, ws_cloud_scores, ws_latency)
+                if ws_cloud_ids:
+                    # Per warm-seed: cache top-5 cloud results to Tier 2
+                    ws_scores = [float(s) for s in ws_cloud_scores[:5]]
+                    ws_ids = [str(cid) for cid in ws_cloud_ids[:5]]
+                    cache_diag = self._cache_neighborhood_to_tier2(
+                        ws_ids, ws_scores, query_vector, cluster_id,
+                    )
+                    warm_seeded_count = cache_diag.get("cache_admitted_count", 0)
+                    result["warm_seeded"] = warm_seeded_count
+                    self._warm_seeded = True  # per warm-seed: one-time flag
+                    if ws_cloud_scores:
+                        self._update_adaptive_threshold(float(ws_cloud_scores[0]))
+            except Exception as e:
+                logger.warning(f"[WARM-SEED] Q1 warm-seed failed: {e}")
+
+        # For Q2+ (or Q1 if warm-seed failed): fire speculative cloud immediately.
+        if warm_seed_cloud_result is None:
+            cloud_future = self.tier_search_executor.submit(
+                self.cloud_vdb.search, query_vector, k
             )
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # RERANKER GATE
+        # ═══════════════════════════════════════════════════════════════════════
+        local_has_k_results = len(all_local_results) >= k
+        best_local_similarity = 0.0
+        best_local_tier_actual = None
+        best_local_distance_actual = None
+        if all_local_results:
+            best_local_similarity = self._distance_to_similarity(
+                float(all_local_results[0]["score"])
+            )
+            best_local_tier_actual = all_local_results[0]["tier"]
+            best_local_distance_actual = float(all_local_results[0]["score"])
+            result["best_local_tier"] = best_local_tier_actual
+            result["best_local_distance"] = best_local_distance_actual
+            result["best_local_similarity"] = best_local_similarity
+
+        best_local_relevance = -10.0
+        reranked_local = None
+        local_raw_scores = []
+        local_reranked_ids = []
+        if local_has_k_results:
+            try:
+                from src.reranker import rerank_with_threshold, feed_calibration_signal
+
+                local_ids = [str(r["id"]) for r in all_local_results[:k]]
+                local_texts = self._get_doc_texts(local_ids)
+                if local_texts:
+                    # Per §19.2: rerank_with_threshold gates via raw-score threshold +
+                    # adaptive gap heuristic (gap fires only when raw < 3.0).
+                    reranked_local, best_local_relevance, all_reranked = rerank_with_threshold(
+                        query_text,
+                        local_texts,
+                        local_ids,
+                        relevance_threshold=self.RERANKER_THRESHOLD,
+                        top_k=k,
+                    )
+                    local_raw_scores = [r["raw_score"] for r in all_reranked]
+                    local_reranked_ids = [r["id"] for r in all_reranked]
+                    best_raw = all_reranked[0]["raw_score"] if all_reranked else -10.0
+                    result["reranker_best_relevance"] = best_raw
+                    result["reranker_passed_count"] = len(reranked_local)
+                    result["reranker_total_count"] = len(all_reranked)
+            except Exception as e:
+                logger.warning(f"[RERANKER] Re-ranking failed, forcing cloud: {e}")
+                best_local_relevance = -10.0
+                result["reranker_best_relevance"] = -10.0
+
+        can_serve_locally = local_has_k_results and len(reranked_local) > 0
+
+        # Diagnostic logging
+        matching_anchor_id = None
+        for aid, anch in self.anchor_system.anchors.items():
+            if self.anchor_system.belongs_to(query_vector, aid):
+                matching_anchor_id = aid
+                break
+        from src.reranker import get_calibrator
+        calibrator = get_calibrator()
+        score_gap = 0.0
+        if local_raw_scores and len(local_raw_scores) >= 2:
+            sorted_raw = sorted(local_raw_scores, reverse=True)
+            score_gap = sorted_raw[0] - sorted_raw[1]
+        logger.info(
+            f"[DIAG] q={self.query_count} anchors={len(self.anchor_system.anchors)} "
+            f"was_absorbed={bool(matching_anchor_id)} tier2={self.local_vdb.get_dynamic_count()} "
+            f"local_top_sim={best_local_similarity:.3f} gap={score_gap:.3f} "
+            f"decision={'LOCAL' if can_serve_locally else 'CLOUD'} "
+            f"cal_a={calibrator.a:.3f} cal_b={calibrator.b:.3f} cal_n={calibrator.n_updates}"
+        )
+
+        if can_serve_locally:
+            # P2: Cancel speculative cloud call (best-effort)
+            if cloud_future and not cloud_future.done():
+                cloud_future.cancel()
+
+            top_k = all_local_results[:k]
+            result_ids = [str(r["id"]) for r in top_k]
+            result_scores = [
+                self._distance_to_similarity(float(r["score"])) for r in top_k
+            ]
+            best_tier = top_k[0]["tier"]
+
+            if best_tier == "tier2_dynamic":
+                self._tier2_serves += 1
+
+            total_time = (time.time() - start_time) * 1000
+
+            result.update(
+                {
+                    "ids": result_ids,
+                    "scores": result_scores,
+                    "source": best_tier,
+                    "latency_ms": total_time,
+                    "confidence": best_local_similarity,
+                    "parallel_hybrid": True,
+                    "served_locally": True,
+                    "local_overlap": k,
+                    "local_overlap_pct": 100.0,
+                    "tier2_fill_rate": fill_rate,
+                    "reranker_best_relevance": best_local_relevance,
+                }
+            )
+
+            if self.metrics:
+                self.metrics.record_query(
+                    source=best_tier,
+                    latency_ms=total_local_latency,
+                    prefetch_fetched=0,
+                    prefetch_skipped=0,
+                )
+
+            logger.info(
+                f"[PARALLEL] Local-first path (fill={fill_rate:.0%}, sim={best_local_similarity:.3f}, rel={best_local_relevance:.2f})"
+            )
+
+            if self.prefetch_enabled:
+                self._smart_prefetch(
+                    query_vector,
+                    query_id,
+                    query_text,
+                    result,
+                    cluster_id,
+                    prediction_match,
+                )
+
+            return self._finalize_result(result)
+
+        # P2: Local failed reranker gate — await speculative cloud result.
+        cloud_ids = cloud_scores = cloud_latency_ms = None
+        try:
+            if warm_seed_cloud_result is not None:
+                cloud_ids, cloud_scores, cloud_latency_ms = warm_seed_cloud_result
+            elif cloud_future is not None:
+                cloud_ids, cloud_scores, cloud_latency_ms = cloud_future.result(timeout=10.0)
+            else:
+                raise RuntimeError("No speculative cloud call available")
         except Exception as e:
             logger.warning(
                 f"[PARALLEL] Cloud search failed: {e}, falling back to local-only"
@@ -678,18 +892,19 @@ class HybridRouter:
         if cloud_scores:
             self._update_adaptive_threshold(float(cloud_scores[0]))
 
-        # Compute local coverage: how many cloud top-k IDs are already in local?
-        local_id_set = set()
-        for r in all_local_results:
-            local_id_set.add(str(r["id"]))
+        # Per online Platt scaling: cloud fallback = implicit ground truth.
+        if local_raw_scores and cloud_ids:
+            feed_calibration_signal(
+                local_raw_scores=local_raw_scores,
+                local_ids=local_reranked_ids,
+                cloud_ids=cloud_ids,
+            )
 
         local_overlap = 0
         for cid in cloud_ids or []:
             if str(cid) in local_id_set:
                 local_overlap += 1
 
-        # Return cloud results as the authoritative answer
-        # Per parallel_hybrid: cloud is truth, local is accelerator
         result_ids = [str(cid) for cid in (cloud_ids or [])]
         result_scores = [float(s) for s in (cloud_scores or [])]
 
@@ -701,8 +916,11 @@ class HybridRouter:
                 "latency_ms": total_time,
                 "confidence": cloud_scores[0] if cloud_scores else 0.0,
                 "parallel_hybrid": True,
+                "served_locally": False,
                 "local_overlap": local_overlap,
                 "local_overlap_pct": local_overlap / max(len(result_ids), 1) * 100,
+                "tier2_fill_rate": fill_rate,
+                "reranker_best_relevance": best_local_relevance,
             }
         )
 
@@ -715,7 +933,6 @@ class HybridRouter:
             )
 
         # Cache cloud results NOT already in local to Tier 2 (reactive loop)
-        # Per anchor policy / Tier 2 bounded admission
         if cloud_ids and cloud_scores:
             cache_ids = []
             cache_scores = []
@@ -734,7 +951,6 @@ class HybridRouter:
                 result.update(cache_diag)
                 result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
 
-        # Prefetch for future queries
         if self.prefetch_enabled:
             self._smart_prefetch(
                 query_vector,

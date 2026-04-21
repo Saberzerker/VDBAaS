@@ -3,21 +3,14 @@
 """
 Storage Engine with Fixed-Size Dynamic Layer and Weight Tracking
 
-Think of this as the BACKPACK that holds 700 cookies (vectors).
-
 Key Features:
-- Fixed 700 capacity (doesn't grow)
-- Tracks stars (weights) for each cookie (vector)
-- Can check: "do I already have this cookie?" (neighborhood search)
-- Can evict weakest cookies when full
-
-OPTIMIZED (2025-11-30):
-- HNSW index for 3-5Ã— faster searches
-- INT8 quantization for 4Ã— memory reduction
-- Metadata filtering with inverted index (7Ã— faster filtered searches)
-
-Author: Saberzerker
-Date: 2025-11-30 (FULLY OPTIMIZED)
+- Fixed capacity from config (doesn't grow)
+- Tracks weights for each vector
+- Neighborhood dedup check before admission
+- Weight-based eviction when full
+- HNSW index for fast searches
+- Optional INT8 quantization for memory reduction
+- Metadata filtering with inverted index
 """
 
 import faiss
@@ -50,12 +43,10 @@ class StorageEngine:
     Two-tier storage with fixed-size dynamic layer.
 
     TIER 1 (Permanent):
-    - 300 vectors (read-only)
-    - Like "kitchen cookies" (always there)
+    - Bounded (read-only, loaded from disk)
 
     TIER 2 (Dynamic):
-    - 700 vectors (read-write, FIXED SIZE)
-    - Like "backpack cookies" (smart swapping)
+    - Bounded capacity (read-write, FIXED SIZE)
 
     OPTIMIZATIONS:
     - HNSW index for fast approximate search
@@ -123,7 +114,7 @@ class StorageEngine:
         }
 
         # FIXED CAPACITY
-        self.dynamic_capacity = DYNAMIC_LAYER_CAPACITY  # 700
+        self.dynamic_capacity = DYNAMIC_LAYER_CAPACITY
 
         # âœ… OPTIMIZATION 3: INT8 Quantization
         self.use_quantization = getattr(config, "USE_QUANTIZATION", False)
@@ -772,7 +763,7 @@ class StorageEngine:
         return candidate_ids if candidate_ids is not None else set()
 
     def exists_in_dynamic_neighborhood(
-        self, query_vector: np.ndarray, threshold: float = 0.90
+        self, query_vector: np.ndarray, threshold: float = 0.98  # Per §19.2 D1: raised from 0.90
     ) -> bool:
         """Check if similar vector exists in dynamic (SMART CHECK)."""
         ids, distances = self.search_dynamic(query_vector, k=1)
@@ -879,22 +870,31 @@ class StorageEngine:
             }
 
     def get_metadata_stats(self) -> Dict:
-        """Get metadata index statistics."""
+        """Get comprehensive statistics about dynamic layer metadata."""
+        source_counts = defaultdict(int)
+        phase_counts = defaultdict(int)
+        for meta in self.dynamic_metadata.values():
+            source_counts[meta.get("source", "unknown")] += 1
+            phase = meta.get("phase")
+            if phase:
+                phase_counts[phase] += 1
+        return {
+            "source_counts": dict(source_counts),
+            "phase_counts": dict(phase_counts),
+        }
+
+    def get_dynamic_metadata_batch(self, doc_ids: List[str]) -> Dict[str, Dict]:
+        """Return metadata dicts for a batch of dynamic-layer doc IDs.
+
+        Per Tier 2 hit decomposition: the benchmark needs to know whether
+        each Tier 2 search hit was admitted via reactive_cache or
+        predictive_prefetch.  Missing IDs (not in Tier 2) return {}.
+        """
         with self.lock:
-            stats = {"total_vectors": self._count_dynamic(), "index_categories": {}}
-
-            for category, index in self.metadata_index.items():
-                stats["index_categories"][category] = {
-                    "unique_values": len(index),
-                    "distribution": {
-                        str(value): len(ids)
-                        for value, ids in sorted(
-                            index.items(), key=lambda x: len(x[1]), reverse=True
-                        )[:5]
-                    },
-                }
-
-            return stats
+            return {
+                doc_id: dict(self.dynamic_metadata.get(doc_id, {}))
+                for doc_id in doc_ids
+            }
 
     def save_dynamic_state(self):
         """Save dynamic layer to disk."""

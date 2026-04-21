@@ -47,6 +47,16 @@ Two search MCPs are available: **Exa** (semantic, AI/ML-first, deep research) an
 
 **Quota tracking:** At session start, check `ctx_knowledge(action="recall", query="search quota")`. After each search, record usage via `ctx_knowledge(action="remember", key="search-quota", category="tools", value="Exa: X, Tavily: Y — YYYY-MM")`.
 
+## Caveman mode
+
+At session start, load the caveman skill using `skill(name="caveman")`. Default intensity: **full**. Switch with `/caveman lite|full|ultra`. Off: "stop caveman" or "normal mode".
+
+Respond terse like smart caveman. All technical substance stays. Only fluff dies. Drop articles, filler, pleasantries, hedging. Fragments OK. Short synonyms. Technical terms exact. Code blocks unchanged. Errors quoted exact.
+
+Pattern: `[thing] [action] [reason]. [next step].`
+
+Auto-clarity: drop caveman for security warnings, irreversible action confirmations, multi-step sequences where fragment order risks misread. Resume after clear part done.
+
 ## Response format
 
 Lead with code or the implementation decision. Follow with research grounding. End with:

@@ -251,7 +251,28 @@ class HybridVDBBenchmark:
             routing_mode=self.variant,
         )
 
-        print("[VDB] âœ… System initialized")
+        # Per cross-encoder re-ranker: pre-load corpus texts into router
+        # so _get_doc_texts() never needs cloud roundtrips for re-ranking.
+        if self.workload_dir:
+            corpus_path = self.workload_dir / "corpus.jsonl"
+            if corpus_path.exists():
+                import json as _json
+
+                doc_texts = {}
+                with corpus_path.open("r", encoding="utf-8") as _f:
+                    for _line in _f:
+                        _line = _line.strip()
+                        if not _line:
+                            continue
+                        _rec = _json.loads(_line)
+                        _doc_id = str(_rec.get("doc_id") or _rec.get("_id", ""))
+                        _text = _rec.get("text", "")
+                        if _doc_id and _text:
+                            doc_texts[_doc_id] = _text
+                self.router.set_doc_texts(doc_texts)
+                print(f"[VDB] Pre-loaded {len(doc_texts)} corpus texts for re-ranker")
+
+        print("[VDB] System initialized")
         print(f"[VDB] Permanent dir:   {self.permanent_dir}")
         print(f"[VDB] Dynamic dir:     {self.dynamic_dir}")
 
@@ -435,7 +456,36 @@ class HybridVDBBenchmark:
                 "turn_id": metadata.get("turn_id"),
                 "trace_id": metadata.get("trace_id"),
                 "order_index": metadata.get("order_index"),
+                # Per §19.1: Three prediction metrics tracked per-query
+                "prediction_hit": result.get("prediction_hit", False),
+                "served_locally": result.get("served_locally", False),
+                # Per §19.1 diagnostic: reranker gate values
+                "reranker_best_relevance": result.get("reranker_best_relevance"),
+                "reranker_passed_count": result.get("reranker_passed_count", 0),
+                "reranker_total_count": result.get("reranker_total_count", 0),
             }
+
+            # Per Tier 2 hit decomposition: count predictive vs reactive hits
+            tier2_result_count = result.get("tier2_results", 0)
+            if tier2_result_count and tier2_result_count > 0:
+                returned_ids = result.get("ids", [])
+                if returned_ids:
+                    t2_meta = self.local_vdb.get_dynamic_metadata_batch(
+                        [str(rid) for rid in returned_ids]
+                    )
+                    row["tier2_predictive_hits"] = sum(
+                        1
+                        for m in t2_meta.values()
+                        if m.get("source") == "predictive_prefetch"
+                    )
+                    row["tier2_reactive_hits"] = sum(
+                        1
+                        for m in t2_meta.values()
+                        if m.get("source") == "reactive_cache"
+                    )
+                else:
+                    row["tier2_predictive_hits"] = 0
+                    row["tier2_reactive_hits"] = 0
             if expected_ids is not None:
                 row["expected_ids_count"] = len(expected_ids[i])
                 ranking = compute_ranking_metrics(
@@ -455,6 +505,13 @@ class HybridVDBBenchmark:
 
                 # Cache snapshot
                 cache_stats = self.local_vdb.get_dynamic_stats()
+                meta_stats = self.local_vdb.storage.get_metadata_stats()
+                cache_stats["predictive_count"] = meta_stats["source_counts"].get(
+                    "predictive_prefetch", 0
+                )
+                cache_stats["reactive_count"] = meta_stats["source_counts"].get(
+                    "reactive_cache", 0
+                )
                 self.results["cache_snapshots"].append(
                     {"query_num": i + 1, **cache_stats}
                 )
@@ -504,6 +561,25 @@ class HybridVDBBenchmark:
                         row.get("cache_insert_failed_count", 0) or 0
                         for row in self.results["per_query"]
                     )
+                ),
+                # Per §19.1: Three prediction metrics
+                "prediction_accuracy_pct": (
+                    sum(1 for r in self.results["per_query"] if r.get("prediction_hit"))
+                    / len(self.results["per_query"]) * 100
+                    if self.results["per_query"] else 0.0
+                ),
+                "tier2_hit_rate_pct": (
+                    sum(1 for r in self.results["per_query"] if r.get("source") == "tier2_dynamic")
+                    / len(self.results["per_query"]) * 100
+                    if self.results["per_query"] else 0.0
+                ),
+                "prediction_yield_pct": (
+                    sum(
+                        1 for r in self.results["per_query"]
+                        if r.get("prediction_hit") and r.get("source") == "tier2_dynamic"
+                    )
+                    / len(self.results["per_query"]) * 100
+                    if self.results["per_query"] else 0.0
                 ),
             }
         )
@@ -589,6 +665,22 @@ class HybridVDBBenchmark:
             print(f"Active predictions:   {final_anchors.get('active_predictions', 0)}")
             print(
                 f"Prediction accuracy:  {final_anchors.get('prediction_accuracy', 0.0):.1f}%"
+            )
+
+        # Per §19.1: Three prediction metrics
+        if metrics.get("prediction_accuracy_pct") is not None:
+            print("\nPREDICTION METRICS (per §19.1):")
+            print(
+                f"  Accuracy (geometric): {metrics['prediction_accuracy_pct']:.1f}%"
+                f"  — did query land in predicted basin?"
+            )
+            print(
+                f"  Tier 2 hit rate:      {metrics['tier2_hit_rate_pct']:.1f}%"
+                f"  — fraction served from Tier 2"
+            )
+            print(
+                f"  Prediction yield:     {metrics['prediction_yield_pct']:.1f}%"
+                f"  — predicted AND served from Tier 2"
             )
 
         if len(self.results["cache_snapshots"]) > 0:

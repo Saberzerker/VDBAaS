@@ -6,7 +6,7 @@ Handles cloud storage, search, and vector retrieval.
 
 import logging
 import time
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 from qdrant_client import QdrantClient
@@ -164,6 +164,29 @@ class QdrantCloudClient:
             logger.error(f"[CLOUD] Batch retrieve failed: {e}")
             return []
 
+    def get_payloads_by_ids(self, ids: List[Any]) -> Dict[str, Dict]:
+        """Fetch payloads (including text) by doc IDs (batch, no vectors).
+
+        Per cross-encoder re-ranker integration: the router needs document
+        text to score query-document relevance.  Returns: {external_doc_id: payload_dict, ...}
+        """
+        try:
+            normalized_ids = [to_qdrant_point_id(point_id) for point_id in ids]
+            records = self.client.retrieve(
+                collection_name=self.collection_name,
+                ids=normalized_ids,
+                with_vectors=False,
+            )
+            result = {}
+            for record in records:
+                payload = getattr(record, "payload", None) or {}
+                ext_id = external_doc_id(record.id, payload)
+                result[ext_id] = payload
+            return result
+        except Exception as e:
+            logger.error(f"[CLOUD] Batch payload retrieve failed: {e}")
+            return {}
+
     def get_collection_stats(self) -> dict:
         """Get cloud collection statistics."""
         try:
@@ -176,6 +199,78 @@ class QdrantCloudClient:
             }
         except Exception as e:
             return {"error": str(e)}
+
+    def recommend(
+        self,
+        positive_ids: List[Any],
+        limit: int = 20,
+    ) -> Tuple[List[str], List[float], float]:
+        """Find vectors similar to the given positive examples.
+
+        Per warm-seed neighborhood expansion (THEORY.md §Q2):
+        Q1 cloud top-K results are used as positive examples. We fetch
+        their vectors, average them as the query centroid, and search
+        for neighbors — ~30 vectors seeded to Tier 2.
+
+        Returns (ids, scores, latency_ms).
+        """
+        start_time = time.time()
+        try:
+            # Fetch vectors for positive examples
+            normalized = [to_qdrant_point_id(pid) for pid in positive_ids]
+            records = self.client.retrieve(
+                collection_name=self.collection_name,
+                ids=normalized,
+                with_vectors=True,
+            )
+
+            if not records:
+                return [], [], (time.time() - start_time) * 1000
+
+            # Average the positive vectors as the query centroid
+            vectors = [np.array(r.vector) for r in records if r.vector]
+            if not vectors:
+                return [], [], (time.time() - start_time) * 1000
+
+            centroid = np.mean(vectors, axis=0)
+            norm = np.linalg.norm(centroid)
+            if norm > 0:
+                centroid = centroid / norm
+
+            # Search for neighbors using the centroid
+            if hasattr(self.client, "query_points"):
+                response = self.client.query_points(
+                    collection_name=self.collection_name,
+                    query=centroid.tolist(),
+                    limit=limit,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                results = response.points
+            else:
+                results = self.client.search(
+                    collection_name=self.collection_name,
+                    query_vector=centroid.tolist(),
+                    limit=limit,
+                    with_payload=False,
+                )
+
+            latency_ms = (time.time() - start_time) * 1000
+
+            ids = [
+                external_doc_id(r.id, getattr(r, "payload", None))
+                for r in results
+            ]
+            scores = [r.score for r in results]
+
+            logger.info(
+                f"[CLOUD] Recommend: {len(ids)} neighbors from {len(vectors)} seeds ({latency_ms:.0f}ms)"
+            )
+            return ids, scores, latency_ms
+
+        except Exception as e:
+            logger.warning(f"[CLOUD] Recommend failed: {e}")
+            return [], [], (time.time() - start_time) * 1000
 
     def clear_collection(self):
         """Clear all vectors (for testing)."""

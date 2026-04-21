@@ -150,12 +150,10 @@ class LocalVDB:
     # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
     def exists_in_dynamic_neighborhood(
-        self, query_vector: np.ndarray, threshold: float = 0.90
+        self, query_vector: np.ndarray, threshold: float = 0.98  # Per §19.2 D1: raised from 0.90
     ) -> bool:
         """
-        ðŸ” SMART CHECK: Does similar vector exist in dynamic?
-
-        This is THE KEY innovation!
+        SMART CHECK: Does similar vector exist in dynamic?
 
         Before fetching from cloud:
           if local_vdb.exists_in_dynamic_neighborhood(prediction):
@@ -163,7 +161,7 @@ class LocalVDB:
 
         Args:
             query_vector: Vector to check
-            threshold: Similarity threshold (0.90 = 90% similar)
+            threshold: Similarity threshold (0.98 = near-exact duplicate only)
 
         Returns:
             True if neighborhood exists (skip fetch!)
@@ -246,3 +244,7 @@ class LocalVDB:
         """Save dynamic layer to disk."""
         self.storage.save_dynamic_state()
         logger.info("[LOCAL VDB] State saved")
+
+    def get_dynamic_metadata_batch(self, doc_ids: List[str]) -> Dict[str, Dict]:
+        """Return metadata dicts for a batch of dynamic-layer doc IDs."""
+        return self.storage.get_dynamic_metadata_batch(doc_ids)

@@ -48,11 +48,21 @@ class Config:
     # STORAGE CAPACITY (THREE-TIER ARCHITECTURE)
     # ═══════════════════════════════════════════════════════════
 
-    # TIER 1: Permanent Layer (Kitchen - Privacy Layer)
-    PERMANENT_LAYER_CAPACITY = 2000  # Scaled for 171K-doc datasets (~1.2% of corpus)
+    # Per §22.6 + Step 5: Percentage-based tier sizing.
+    # Tier 1 = 3% of corpus (permanent centroids, motor memory)
+    # Tier 2 = 15% of corpus (adaptive working set, working memory)
+    # Tier 3 = 100% of corpus (cloud, unlimited)
+    #
+    # Increased from 1%/5% after Step 3 showed 99.9% neighborhood skip rate
+    # on NFCorpus — T2 was too small to build a diverse working set.
+    # 3%/15% gives NFCorpus: T1=109, T2=545 (enough room for diversity).
+    # TREC-COVID: T1=5133, T2=25650 (still bounded, <30% of corpus).
+    TIER1_PERCENT = 0.03   # 3% of corpus — permanent centroids
+    TIER2_PERCENT = 0.15   # 15% of corpus — adaptive working set
 
-    # TIER 2: Dynamic Layer (Learning Engine, FIXED SIZE!)
-    DYNAMIC_LAYER_CAPACITY = 3000  # Scaled for 171K-doc datasets (~1.7% of corpus)
+    # Fallback fixed capacities (used when corpus size is unknown at init)
+    PERMANENT_LAYER_CAPACITY = 3000  # Will be overridden by TIER1_PERCENT * corpus_size
+    DYNAMIC_LAYER_CAPACITY = 15000   # Will be overridden by TIER2_PERCENT * corpus_size
 
     # Hot partition (in-memory portion of dynamic)
     HOT_PARTITION_RAM_LIMIT = 1500  # Half of dynamic in RAM for speed
@@ -102,12 +112,93 @@ class Config:
     # Prediction matching threshold
     PREDICTION_SIMILARITY_THRESHOLD = 0.85  # 85% similar = prediction match
 
-    # Neighborhood checking thresholds (SMART CHECK!)
-    # These determine when to SKIP fetching (because we already have it)
+# ═══════════════════════════════════════════════════════════════
+    # DECOUPLED NEIGHBORHOOD THRESHOLDS (Per §22 Step 1.5 / HAKES insight)
+    # ═══════════════════════════════════════════════════════════════
+    # HAKES (arXiv 2505.12524) decouples compression parameters for
+    # insertion vs search. Our neighborhood_threshold was the same
+    # for admission and search dedup — this is wrong.
+    #
+    # ADMISSION (loose, 0.85): When caching cloud results to Tier 2,
+    # we WANT to admit diverse vectors. A loose threshold lets more
+    # vectors in, building a richer working set. Only block vectors
+    # that are near-identical to existing Tier 2 residents.
+    #
+    # SEARCH DEDUP (tight, 0.98): When serving query results to the
+    # user, we must NOT return duplicate/near-duplicate documents.
+    # A tight threshold ensures only near-exact dupes are filtered.
+    # Per §19.2 D1: 0.98 = near-exact duplicate only.
+    NEIGHBORHOOD_THRESHOLD_ADMISSION = 0.85   # Loose: admit diverse vectors to Tier 2
+    NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP = 0.98  # Tight: only block near-exact dupes in results
+    # Per §22 Step 1.5 fix: reactive cache bypasses neighborhood check entirely
+    # (confirmed-relevant docs should always enter Tier 2; exact-ID dedup is sufficient).
+    # Predictive prefetch uses a higher threshold (0.95) to avoid near-duplicate
+    # speculative fetches while still admitting diverse predictions.
+    NEIGHBORHOOD_THRESHOLD_PREFETCH_ADMISSION = 0.95  # Loose-but-not-bypass for prefetch
+
+    # ═══════════════════════════════════════════════════════════════════════════════
+    # HYBRID GATE (Phase 5: BM25+cosine replaces cross-encoder)
+    # ═══════════════════════════════════════════════════════════════════════════════
+    # The cross-encoder (MS-MARCO-MiniLM-L6-v2) rejected 96.7% of local results
+    # on NFCorpus (domain mismatch) and added 90ms latency. Replaced with a
+    # lightweight BM25+cosine hybrid gate that runs in <0.1ms.
+    #
+    # gate_signal = alpha * cosine_similarity + (1 - alpha) * normalize(bm25_score)
+    # If gate_signal >= adaptive_threshold: serve locally.
+    # Else: fall through to cloud.
+    #
+    # Based on: BM25 [Robertson & Zaragoza, 2009]; hybrid fusion proven
+    # effective in BEIR [Thakur et al., 2021] where sparse+dense > either alone.
+    GATE_ALPHA = 0.7              # Weight for cosine similarity (0.7 = cosine-dominant)
+    # Per Phase 5.7 analysis: gate signal on NFCorpus has mean=0.87, std=0.067.
+    # A threshold of 0.70 is 2.5 std below mean — rejects essentially nothing.
+    # Empirical analysis shows threshold must be at or above the signal mean
+    # (0.88+) to meaningfully reject poor local results.
+    #
+    # The cold-start nDCG when serving cloud directly was 0.611, vs 0.145 when
+    # serving locally at threshold 0.70. Raising the threshold forces cloud
+    # fallbacks, which drives reactive admissions to Tier 2, which populates
+    # Tier 2 with confirmed-relevant documents.
+    #
+    # Phase-aware step sizes:
+    #   Cold/warmup: step_up=0.05 (aggressive — need signal fast)
+    #   Steady:      step_up=0.02 (conservative — stable)
+    # The AdaptiveThreshold._adapt() uses step_up/step_down from config.
+    GATE_INITIAL_THRESHOLD = 0.90  # Per Phase 5.7: must be near signal mean
+    GATE_PRECISION_WINDOW = 50     # Sliding window for adaptive threshold
+    GATE_TARGET_PRECISION = 0.70   # Target local precision for adaptive threshold
+    GATE_STEP_UP = 0.05           # Threshold increase when precision < target (was 0.02)
+    GATE_STEP_DOWN = 0.01         # Threshold decrease when precision > target+0.05
+    GATE_MIN_THRESHOLD = 0.50     # Floor for adaptive threshold
+    GATE_MAX_THRESHOLD = 0.98     # Ceiling for adaptive threshold (was 0.95)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+    # SHADOW PROBE CALIBRATION (Phase 5.7)
+    # ═══════════════════════════════════════════════════════════════════════════════
+    # The hybrid gate's adaptive threshold needs cloud ground truth to calibrate.
+    # Without periodic cloud probes, the threshold stays at 0.70 forever (the
+    # NFCorpus problem: 100% local hit rate, 63.7% below cloud nDCG@10).
+    #
+    # Phase definitions:
+    #   Cold (queries 1-5):   Serve cloud results directly. Need ground truth fast.
+    #   Warmup (queries 6-20): Serve local, shadow-probe cloud every 5th query.
+    #   Steady (queries 21+):  Serve local, shadow-probe cloud every 10th query.
+    #
+    # "Shadow" means: fire cloud async, compare with local when cloud completes,
+    # feed record_outcome(). The user sees local results immediately.
+    # "Cold" is different: the user sees cloud results because we have no
+    # calibration data yet and can't trust the gate.
+    #
+    # Based on: Adaptive threshold calibration via periodic ground-truth probes
+    # (THEORY.md §20); cold-start probing per RaLMSpec [Zheng et al., ICML 2024].
+    CALIBRATION_COLD_QUERIES = 5       # Queries 1-5: serve cloud directly
+    CALIBRATION_WARMUP_QUERIES = 20    # Queries 6-20: shadow probe every Nth
+    CALIBRATION_PROBE_INTERVAL_COLD = 1    # Cold: every query goes to cloud
+    CALIBRATION_PROBE_INTERVAL_WARMUP = 5  # Warmup: every 5th query probes cloud
+    CALIBRATION_PROBE_INTERVAL_STEADY = 10 # Steady: every 10th query probes cloud
+
+    # Phase-based prefetch thresholds (used for PREDICTION matching, not admission)
     # Per §19.2 D1: raised from 0.85/0.90/0.92 to 0.98 across all phases.
-    # 0.98 = near-exact duplicate only. QVCache (PVLDB 2026) proves global
-    # thresholds cause up to 16% recall loss; 0.90 was blocking distinct
-    # documents in homogeneous workloads (TREC-COVID: 230/230 duplicate skips).
     NEIGHBORHOOD_THRESHOLD_COLD = 0.98  # Cold start — only block exact dupes
     NEIGHBORHOOD_THRESHOLD_WARMUP = 0.98  # Warmup — only block exact dupes
     NEIGHBORHOOD_THRESHOLD_STEADY = 0.98  # Steady state — only block exact dupes
@@ -251,9 +342,27 @@ PREFETCH_K = config.PREFETCH_K
 COLD_START_QUERIES = config.COLD_START_QUERIES
 WARMUP_QUERIES = config.WARMUP_QUERIES
 PREDICTION_SIMILARITY_THRESHOLD = config.PREDICTION_SIMILARITY_THRESHOLD
+NEIGHBORHOOD_THRESHOLD_ADMISSION = config.NEIGHBORHOOD_THRESHOLD_ADMISSION
+NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP = config.NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP
+NEIGHBORHOOD_THRESHOLD_PREFETCH_ADMISSION = config.NEIGHBORHOOD_THRESHOLD_PREFETCH_ADMISSION
 NEIGHBORHOOD_THRESHOLD_COLD = config.NEIGHBORHOOD_THRESHOLD_COLD
 NEIGHBORHOOD_THRESHOLD_WARMUP = config.NEIGHBORHOOD_THRESHOLD_WARMUP
 NEIGHBORHOOD_THRESHOLD_STEADY = config.NEIGHBORHOOD_THRESHOLD_STEADY
+# Per Phase 5: Hybrid gate config (BM25+cosine replaces cross-encoder)
+GATE_ALPHA = config.GATE_ALPHA
+GATE_INITIAL_THRESHOLD = config.GATE_INITIAL_THRESHOLD
+GATE_PRECISION_WINDOW = config.GATE_PRECISION_WINDOW
+GATE_TARGET_PRECISION = config.GATE_TARGET_PRECISION
+GATE_STEP_UP = config.GATE_STEP_UP
+GATE_STEP_DOWN = config.GATE_STEP_DOWN
+GATE_MIN_THRESHOLD = config.GATE_MIN_THRESHOLD
+GATE_MAX_THRESHOLD = config.GATE_MAX_THRESHOLD
+# Per Phase 5.7: Shadow probe calibration constants
+CALIBRATION_COLD_QUERIES = config.CALIBRATION_COLD_QUERIES
+CALIBRATION_WARMUP_QUERIES = config.CALIBRATION_WARMUP_QUERIES
+CALIBRATION_PROBE_INTERVAL_COLD = config.CALIBRATION_PROBE_INTERVAL_COLD
+CALIBRATION_PROBE_INTERVAL_WARMUP = config.CALIBRATION_PROBE_INTERVAL_WARMUP
+CALIBRATION_PROBE_INTERVAL_STEADY = config.CALIBRATION_PROBE_INTERVAL_STEADY
 NOISE_SCALE_COLD = config.NOISE_SCALE_COLD
 NOISE_SCALE_WARMUP = config.NOISE_SCALE_WARMUP
 NOISE_SCALE_STEADY = config.NOISE_SCALE_STEADY

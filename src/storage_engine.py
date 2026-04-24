@@ -32,6 +32,8 @@ from src.config import (
     VECTOR_DIMENSION,
     DYNAMIC_LAYER_CAPACITY,
     HOT_PARTITION_RAM_LIMIT,
+    NEIGHBORHOOD_THRESHOLD_ADMISSION,
+    NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP,
 )
 from src.quantization import INT8Quantizer
 
@@ -114,7 +116,7 @@ class StorageEngine:
         }
 
         # FIXED CAPACITY
-        self.dynamic_capacity = DYNAMIC_LAYER_CAPACITY
+        self.dynamic_capacity = config.DYNAMIC_LAYER_CAPACITY
 
         # âœ… OPTIMIZATION 3: INT8 Quantization
         self.use_quantization = getattr(config, "USE_QUANTIZATION", False)
@@ -380,6 +382,10 @@ class StorageEngine:
         """Return True when a dynamic resident with this ID is currently present."""
         return vec_id in self.dynamic_metadata and vec_id not in self.deleted_ids
 
+    def has_permanent_id(self, vec_id: str) -> bool:
+        """Return True when a permanent (Tier 1) resident with this ID is currently present."""
+        return vec_id in self.permanent_metadata
+
     def insert_dynamic(
         self, vectors: np.ndarray, ids: List[str], metadata: Optional[Dict] = None
     ):
@@ -471,13 +477,24 @@ class StorageEngine:
         *,
         neighborhood_threshold: Optional[float] = None,
     ) -> Dict[str, int]:
-        """Atomically dedupe, evict if needed, and admit one vector into the dynamic layer."""
+        """Atomically dedupe, evict if needed, and admit one vector into the dynamic layer.
+
+        Per §22 Step 1.5 / HAKES insight: the neighborhood_threshold here controls
+        ADMISSION — how similar a candidate must be to an existing Tier 2 resident
+        to be skipped. This should be LOOSE (0.85) so diverse vectors get in.
+        For SEARCH dedup (preventing duplicate results to the user), use
+        search_dedup_check() which uses a TIGHT threshold (0.98).
+        """
         diagnostics = {
             "cache_admitted_count": 0,
             "cache_evicted_count": 0,
             "cache_duplicate_skip_count": 0,
             "cache_insert_failed_count": 0,
         }
+
+        # Per §22 Step 1.5: default to admission threshold (loose, 0.85)
+        if neighborhood_threshold is None:
+            neighborhood_threshold = NEIGHBORHOOD_THRESHOLD_ADMISSION
 
         with self.lock:
             vec_id = str(vec_id)
@@ -488,7 +505,7 @@ class StorageEngine:
                 return diagnostics
 
             if neighborhood_threshold is not None and self.dynamic_index.ntotal > 0:
-                # Bounded working-set maintenance: skip near-duplicates before consuming capacity.
+                # Per anchor policy / Tier 2 bounded admission: use cosine conversion
                 distances, indices = self.dynamic_index.search(
                     candidate, min(1, self.dynamic_index.ntotal)
                 )
@@ -497,9 +514,10 @@ class StorageEngine:
                     and indices[0][0] != -1
                     and distances[0][0] != float("inf")
                 ):
-                    # Per anchor policy / Tier 2 bounded admission: use cosine conversion
+                    # Per anchor policy / Tier 2 bounded admission / FAISS L2 inversion
+                    # INVARIANT: vectors in FAISS are unit-normalized (see hybrid_router.py)
                     d = float(distances[0][0])
-                    similarity = max(0.0, 1.0 - d * d / 2.0)
+                    similarity = max(0.0, 1.0 - d * d / 2.0)  # cos_sim = 1 - L2²/2 for unit vectors
                     if similarity >= neighborhood_threshold:
                         diagnostics["cache_duplicate_skip_count"] = 1
                         return diagnostics
@@ -519,6 +537,26 @@ class StorageEngine:
                 diagnostics["cache_insert_failed_count"] = 1
 
         return diagnostics
+
+    def search_dedup_check(
+        self, query_vector: np.ndarray, threshold: Optional[float] = None
+    ) -> bool:
+        """Check if a near-duplicate of query_vector exists in Tier 2.
+
+        Per §22 Step 1.5 / HAKES insight: this uses the TIGHT search dedup
+        threshold (0.98) to prevent returning near-identical results to the
+        user. This is SEPARATE from admission (which uses a loose 0.85 threshold).
+
+        Args:
+            query_vector: Vector to check for near-duplicates
+            threshold: Override threshold (default: NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP)
+
+        Returns:
+            True if near-duplicate exists (should dedup from results)
+        """
+        if threshold is None:
+            threshold = NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP
+        return self.exists_in_dynamic_neighborhood(query_vector, threshold)
 
     def _index_metadata(self, vec_id: str, metadata: Dict):
         """Index metadata for fast filtering."""

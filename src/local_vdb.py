@@ -14,10 +14,10 @@ Date: 2025-11-17 00:10 UTC
 
 import numpy as np
 import logging
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Optional, Dict, Dict
 
 from src.storage_engine import StorageEngine
-from src.config import Config
+from src.config import Config, NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +141,10 @@ class LocalVDB:
         """Return True when a dynamic resident with this ID is currently present."""
         return self.storage.has_dynamic_id(vec_id)
 
+    def has_permanent_id(self, vec_id: str) -> bool:
+        """Return True when a permanent (Tier 1) resident with this ID is currently present."""
+        return self.storage.has_permanent_id(vec_id)
+
     def get_dynamic_stats(self) -> Dict:
         """Get dynamic layer statistics."""
         return self.storage.get_dynamic_stats()
@@ -168,6 +172,26 @@ class LocalVDB:
             False if new neighborhood (go fetch!)
         """
         return self.storage.exists_in_dynamic_neighborhood(query_vector, threshold)
+
+    def search_dedup_check(
+        self, query_vector: np.ndarray, threshold: Optional[float] = None
+    ) -> bool:
+        """Check if a near-duplicate exists in Tier 2 for search dedup.
+
+        Per §22 Step 1.5 / HAKES insight: uses the TIGHT search dedup
+        threshold (0.98) to prevent returning near-identical results to
+        the user. This is SEPARATE from admission (loose, 0.85).
+
+        Args:
+            query_vector: Vector to check for near-duplicates
+            threshold: Override threshold (default: NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP)
+
+        Returns:
+            True if near-duplicate exists (should dedup from results)
+        """
+        if threshold is None:
+            threshold = NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP
+        return self.storage.search_dedup_check(query_vector, threshold)
 
     def get_weakest_dynamic_vector(self) -> Optional[str]:
         """

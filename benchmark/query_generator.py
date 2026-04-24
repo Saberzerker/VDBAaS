@@ -184,7 +184,7 @@ class QueryGenerator:
             queries, prefix="query: "
         )
 
-        print(f"[QUERIES] ✅ Loaded {len(queries)} custom queries")
+        print(f"[QUERIES] [OK] Loaded {len(queries)} custom queries")
 
         return query_ids, queries, query_embeddings
 
@@ -220,7 +220,7 @@ class QueryGenerator:
             query_texts, prefix="query: "
         )
 
-        print(f"[QUERIES] ✅ Generated {len(query_texts)} quick queries")
+        print(f"[QUERIES] [OK] Generated {len(query_texts)} quick queries")
 
         return query_ids, query_texts, query_embeddings
 
@@ -291,7 +291,7 @@ class QueryGenerator:
         print("[QUERIES] Generating embeddings...")
         embeddings = self.data_loader.generate_embeddings(all_texts, prefix="query: ")
 
-        print(f"[QUERIES] ✅ Generated {len(all_ids)} mixed queries")
+        print(f"[QUERIES] [OK] Generated {len(all_ids)} mixed queries")
 
         return all_ids, all_texts, embeddings, all_types
 

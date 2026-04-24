@@ -34,7 +34,7 @@ class QdrantCloudClient:
         )
 
         self._ensure_collection_exists()
-        print(f"[QDRANT] ✅ Connected to collection '{collection_name}'")
+        print(f"[QDRANT] OK Connected to collection '{collection_name}'")
 
     def _ensure_collection_exists(self):
         """Create collection if doesn't exist."""
@@ -82,7 +82,7 @@ class QdrantCloudClient:
         print("[QDRANT] Uploading to cloud...")
         self.client.upsert(collection_name=self.collection_name, points=points)
 
-        print(f"[QDRANT] ✅ Uploaded {len(documents)} vectors")
+        print(f"[QDRANT] OK Uploaded {len(documents)} vectors")
 
         # Verify
         collection_info = self.client.get_collection(self.collection_name)
@@ -144,7 +144,7 @@ class QdrantCloudClient:
             List of numpy arrays (vectors)
         """
         try:
-            # ✅ BATCH RETRIEVE (single API call)
+            # BATCH RETRIEVE (single API call)
             normalized_ids = [to_qdrant_point_id(point_id) for point_id in ids]
             records = self.client.retrieve(
                 collection_name=self.collection_name,

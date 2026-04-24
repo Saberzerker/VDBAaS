@@ -1090,3 +1090,302 @@ Where `hits` = query matched a prediction vector (cosine >= 0.85), `misses` = pr
 | 3 | Split predict from prefetch | Prediction coverage: 33%->100% | Small | Cortex; ChronoCache |
 | 4 | Async cache-to-tier2 | Latency: -50-100ms/query | Medium | General caching; RaLMSpec |
 | 5 | Adaptive reranker threshold | Local hit: 8%->~20% | Medium | QVCache; NMPS |
+
+---
+
+## 20. GATE REPLACEMENT: BM25+COSINE HYBRID (2026-04-23)
+
+**Status: PLANNED — awaiting "green bean" signal to implement**
+
+### 20.1 Root Cause Analysis: Why The Cross-Encoder Gate Failed
+
+The cross-encoder gate (MS-MARCO-MiniLM-L6-v2) rejected 96.7% of local results. This is not a threshold problem or a calibration problem. It is a fundamental domain mismatch.
+
+**Evidence from NFCorpus benchmark (1000 queries, post-Bug-6 fix):**
+
+| Metric | Value |
+|--------|-------|
+| Local hit rate | 10.5% (105/1000) |
+| Cloud hit rate | 89.5% (895/1000) |
+| Reranker passed | 163/4995 (3.3%) |
+| Reranker best relevance (cloud-served) | avg=-3.55, bimodal |
+| Reranker best relevance (local-served) | avg=0.89 |
+| Local latency | 94ms (FAISS 0.5ms + reranker 90ms) |
+| Cloud latency | 189ms |
+| Tier 2 admissions | 1,224 over 1000 queries |
+| Tier 2 final size | 1,487/15,000 (9.9%) |
+| Prediction accuracy | 2% (BEIR, no sessions — expected) |
+
+**The reranker score distribution is bimodal:**
+
+```
+[-11, -10): 112 queries   ← MS-MARCO thinks NFCorpus docs are garbage
+[-10, -9):  115 queries
+[-9, -8):    44 queries
+[-8, -7):    38 queries
+[-7, -6):    17 queries
+[-6, -5):    18 queries
+[-5, -4):    10 queries
+[-4, -3):     6 queries
+[-3, -2):     2 queries
+[-2, -1):     3 queries
+[-1, 0):      3 queries
+[0, 1):     525 queries   ← Mildly positive (these pass threshold -2.0)
+[2, 3):       1 query
+```
+
+25% of queries score -7 to -11. The cross-encoder has never seen medical literature. It systematically under-scores NFCorpus documents. This is documented in §07 but the fix (Platt scaling) addresses overconfidence, not under-scoring.
+
+### 20.2 The Gate Asks The Wrong Question
+
+Current gate: "Is this document relevant in the absolute?" (cross-encoder logit > threshold)
+
+Correct gate: "Is this document relevant enough that waiting 189ms for cloud is not worth it?" (relative quality comparison)
+
+The adaptive threshold (`_update_adaptive_threshold`) already tracks cloud quality. It's just not used in the gate decision. The cross-encoder threshold is hardcoded at -2.0 (later changed to 0.5 in reranker.py). Neither value has a principled relationship to the quality gap between local and cloud.
+
+### 20.3 The Reranker Destroys Latency Advantage
+
+```
+FAISS search:        0.5ms
+Cross-encoder (×5):  90ms     ← the bottleneck
+Total local:         94ms     ← only 2× faster than cloud (189ms)
+```
+
+Without the reranker, local would be <5ms — 40× faster than cloud. The 40× latency advantage is the core thesis of edge deployment. The reranker reduces it to 2×.
+
+### 20.4 BM25 + Cosine Hybrid Gate
+
+**Replacement architecture:**
+
+```python
+# BM25 runs on 5 candidate docs only (not full corpus)
+# ~0.1ms for 5 docs vs ~90ms for cross-encoder on 5 pairs
+candidate_docs = [tier2_texts[doc_id] for doc_id in local_top5_ids]
+bm25 = BM25Okapi([doc.split() for doc in candidate_docs])
+bm25_scores = bm25.get_scores(query.split())
+bm25_normalized = (bm25_scores - bm25_scores.min()) / (bm25_scores.max() - bm25_scores.min() + 1e-8)
+
+gate_signal = alpha * cosine_similarity + (1 - alpha) * bm25_normalized
+serve_locally = gate_signal >= adaptive_threshold
+```
+
+**Why this works for NFCorpus:**
+
+"sugar cancer" and "fructose tumor growth" have low cosine similarity but high BM25 overlap. BM25 catches the lexical signal the cross-encoder was trying to provide, without any domain dependency.
+
+**Why this works generally:**
+
+- Cosine similarity catches semantic proximity (embedding model is domain-agnostic after fine-tuning)
+- BM25 catches lexical overlap (no pretraining, no domain dependency)
+- A document scoring high on BOTH is almost certainly relevant
+- A document scoring high on cosine but low on BM25 is a false neighbor — geometrically close but semantically off
+
+**Latency impact:**
+
+```
+FAISS search:        0.5ms
+BM25 (5 docs):       0.1ms
+Token overlap:       0.05ms
+Adaptive gate:       0.1ms
+Total local:         ~1ms     ← 94× improvement, 189× faster than cloud
+```
+
+**Alpha parameter:** Start at 0.7 (cosine-heavy, BM25 as confirmation). Can be tuned per dataset or adapted online.
+
+### 20.5 Adaptive Gate With Precision Window
+
+**Replaces both the fixed reranker threshold AND Platt scaling's role in threshold adaptation.**
+
+```python
+class AdaptiveGate:
+    def __init__(self):
+        self.threshold = 0.70        # starts conservative
+        self.precision_window = deque(maxlen=50)
+
+    def update_threshold(self, served_locally, cloud_overlap):
+        if served_locally:
+            # cloud_overlap = how many of local top-k appear in cloud top-k
+            self.precision_window.append(1 if cloud_overlap >= 2 else 0)
+
+        if len(self.precision_window) >= 20:
+            precision = sum(self.precision_window) / len(self.precision_window)
+            if precision < 0.4:
+                self.threshold += 0.02   # too many false positives, raise bar
+            elif precision > 0.7:
+                self.threshold -= 0.01   # good precision, lower bar to serve more locally
+```
+
+**Properties:**
+- Self-correcting: if local quality drops, threshold rises; if local quality is good, threshold lowers
+- Transparent: one number to inspect, one mechanism to debug
+- Interpretable: "precision of local results was 0.65 last 50 queries, threshold adjusted to 0.68"
+- No learned parameters: no SGD, no Platt, no calibration phase
+
+### 20.6 What To Remove
+
+| Component | Action | Reason |
+|-----------|--------|--------|
+| Cross-encoder in local path | Remove from routing | 90ms latency, OOD domain, 96.7% rejection |
+| TIER2_TRUST_FACTOR | Remove | Compensates for cross-encoder gap; no longer needed |
+| Platt calibrator in routing | Remove from gate decision | No input signal without cross-encoder |
+| Platt calibrator class | Keep in codebase | May be useful for bandit utility signal in Phase 4 |
+| Fixed RERANKER_THRESHOLD | Remove | Replaced by adaptive gate |
+| `_update_adaptive_threshold` | Extend with precision window | Currently disconnected from gate; connect it |
+
+### 20.7 What Platt Scaling Actually Does After Gate Change
+
+Platt's input is cross-encoder raw scores. Without the cross-encoder in the local path, Platt has no input signal during local routing. It cannot "heal itself" because there's nothing to feed it.
+
+What actually heals is the **system's routing accuracy** — via the adaptive gate with precision window. Platt was a band-aid on a broken gate. Remove the broken gate, and you don't need the band-aid.
+
+**Practical instruction:** Keep `OnlinePlattCalibrator` class and `reranker.py` as a module. Don't delete. Remove the call from the routing decision. Optionally, keep cross-encoder running on cloud results only (for bandit utility signal in Phase 4). This is a Phase 4 decision.
+
+### 20.8 Reactive Cache Admission — Working Correctly
+
+The 5 bugs fixed earlier (synchronous writes, executor workers, neighborhood bypass, weight reinforcement, len(None) crash) plus Bug 6 (corpus texts without manifest) are all working.
+
+**Admission data from benchmark:**
+
+```
+Q1-100:   admitted=291, avg_dyn_size=400
+Q101-200: admitted=226, avg_dyn_size=675
+Q201-300: admitted=140, avg_dyn_size=852
+Q301-400: admitted=110, avg_dyn_size=984
+Q401-500: admitted=96,  avg_dyn_size=1087
+Q501-600: admitted=83,  avg_dyn_size=1171
+Q601-700: admitted=102, avg_dyn_size=1260
+Q701-800: admitted=65,  avg_dyn_size=1345
+Q801-900: admitted=56,  avg_dyn_size=1401
+Q901-1000: admitted=55, avg_dyn_size=1463
+```
+
+Admissions slow down as Tier 2 fills (more ID skips). This is correct convergence behavior. The "silent failure" of 407 queries with zero cache activity is explained by:
+- 303 were cloud-served queries where all cloud results were already in Tier 2 (ID skips)
+- 104 were locally-served queries (nothing to cache — didn't go to cloud)
+
+Neither is a bug. Both are correct behavior.
+
+### 20.9 Two Convergence Curves
+
+The CLEF paper needs to show both curves separately:
+
+1. **Gate accuracy curve:** How fast the BM25+cosine gate learns to correctly route queries. Should converge by query 20-50. This is a learning story.
+
+2. **Coverage curve:** How fast Tier 2 fills with relevant documents. Slower — meaningful by vector 500+. This is a caching story.
+
+Conflating them into one "the system gets smarter" narrative weakens the contribution.
+
+### 20.10 Tier 1 Seeding — Dataset-Shape Approach
+
+**Problem:** k-means centroids are maximally representative but not maximally relevant. An average nutrition document is nobody's top result. Tier 1 has 3,000 vectors (3% of corpus) and zero hits.
+
+**Constraint:** We cannot use query-biased seeding because we don't know queries at ingestion time. The system must work with any dataset.
+
+**Solution: Density-weighted medoid selection**
+
+At dataset ingestion time:
+1. Run k-means (already doing this)
+2. Weight cluster selection by cluster size (large cluster = popular topic)
+3. Pick medoids of largest clusters for Tier 1 (not centroids — actual corpus documents)
+4. Run dataset shape analysis:
+   - Intrinsic dimensionality estimate
+   - Density distribution
+   - Cluster size variance
+5. Use shape to set initial admission threshold:
+   - Homogeneous corpus (NFCorpus-like) → lower threshold (0.65-0.70)
+   - Diverse corpus (TREC-COVID-like) → higher threshold (0.80-0.85)
+
+This is general. Works for any dataset. No query knowledge needed.
+
+**Implementation:** Post gate-fix. Current Tier 1 zero-hit rate is confounded by the broken gate. Fix gate first, then check if Tier 1 still contributes zero.
+
+**Sizing sweep (sequential, not grid):**
+- Fix T2=15%, sweep T1=[1%, 3%, 5%, 8%] → 4 runs
+- Fix T1 at best result, sweep T2=[10%, 15%, 20%, 25%] → 4 runs
+- Total: 8 runs instead of 75
+
+### 20.11 Implementation Phases
+
+**Phase 1: Gate Replacement (Critical Path)**
+
+1. Replace cross-encoder gate with BM25+cosine hybrid gate
+2. Remove TIER2_TRUST_FACTOR (dead code after gate change)
+3. Implement adaptive gate with precision window
+4. Remove cross-encoder from local path (saves 90ms)
+5. Keep Platt calibrator class in codebase (retired, not deleted)
+
+**Phase 2: Benchmark and Validate**
+
+6. Run benchmark with new gate
+7. Measure both convergence curves separately
+8. Record nDCG@10, local hit rate, latency
+
+**Phase 3: Tier 1 Seeding (Post-Gate)**
+
+9. Implement density-weighted medoid selection
+10. Sequential sizing sweep (8 runs)
+
+**Phase 4: Bandit/UCB (Post-Benchmark)**
+
+11. Implement unified bandit with UCB scores and C(t) annealing per §14.3
+
+### 20.12 Expected Impact
+
+| Change | Latency | Local Hit Rate | nDCG Impact |
+|--------|---------|---------------|-------------|
+| Remove cross-encoder | 94ms → ~5ms | Depends on gate | Neutral to positive |
+| BM25+cosine gate | — | 40-60% estimated | Within 5% of cloud |
+| Adaptive threshold | — | Self-tuning | Improves over time |
+| Tier 1 seeding fix | — | +5-10% | +0.02-0.04 |
+
+### 20.13 Bugs Fixed (Session 2026-04-23)
+
+| Bug | Description | Fix | Status |
+|-----|-------------|-----|--------|
+| Bug 1 | `_async_cache()` on background thread — diagnostics lost | Synchronous reactive cache writes | Fixed |
+| Bug 2 | `_prefetch_executor` max_workers=2 — tasks queued | Increased to 4 | Fixed |
+| Bug 3 | `exists_in_dynamic_neighborhood()` used 0.98 for admission | Already correct (0.98 is search dedup) | Not a bug |
+| Bug 4 | `update_dynamic_weight()` never called | Wired delta=+1.0 into local-serving paths | Fixed |
+| Bug 5 | Neighborhood threshold 0.85 blocked NFCorpus admissions | `bypass_neighborhood=True` for reactive; 0.95 for prefetch | Fixed |
+| Bug 6 | Corpus texts not loaded without manifest file | Infer workload path from collection name | Fixed |
+| Bug 7 | Emoji characters crash on Windows cp1252 | Replaced with ASCII equivalents | Fixed |
+| Bug 8 | `len(None)` crash in `can_serve_locally` | Added None check | Fixed |
+| Bug 9 | FAISS L2→cosine formula `1-d²/2` — NOT a bug | Vectors are unit-normalized at every insertion point. Added invariant comments. | Not a bug |
+
+### 20.14 Cross-Encoder Score Distribution (NFCorpus, 1000 queries)
+
+For reference. This is the evidence for the domain mismatch claim.
+
+**Cloud-served queries (895) that had local results:**
+
+```
+Reranker best relevance distribution:
+[-11, -10): 112 queries   ← Catastrophically negative
+[-10, -9):  115 queries
+[-9, -8):    44 queries
+[-8, -7):    38 queries
+[-7, -6):    17 queries
+[-6, -5):    18 queries
+[-5, -4):    10 queries
+[-4, -3):     6 queries
+[-3, -2):     2 queries
+[-2, -1):     3 queries
+[-1, 0):      3 queries
+[0, 1):     525 queries   ← Mildly positive
+[2, 3):       1 query
+```
+
+**Locally-served queries (105):**
+
+```
+Reranker best: min=0.53, avg=0.89, max=1.00
+Reranker passed: avg=1.6 out of 5
+Best local similarity: min=0.922, avg=0.946, max=0.980
+```
+
+The bimodal distribution confirms: MS-MARCO-MiniLM either thinks NFCorpus docs are mildly relevant (0-1) or completely irrelevant (-7 to -11). It cannot reliably distinguish relevant from irrelevant in this domain.
+
+---
+
+*End of THEORY.md v4. Last updated: 2026-04-23 — Gate replacement plan documented, Bug 6-9 logged, BM25+cosine hybrid gate designed, adaptive precision window specified, Tier 1 seeding approach defined, implementation phases locked.*

@@ -60,14 +60,16 @@ class BenchmarkConfig:
     # STORAGE CONFIGURATION
     # ═══════════════════════════════════════════════════════════
 
-    # TIER 1: Permanent (read-only baseline)
-    TIER1_SIZE = 2000  # Scaled for 171K-doc datasets (~1.2% of corpus)
+    # Per §22.6 + Step 5: Percentage-based tier sizing.
+    # Increased from 1%/5% after Step 3 showed 99.9% neighborhood skip rate
+    # on NFCorpus — T2 was too small to build a diverse working set.
+    TIER1_PERCENT = 0.03   # 3% of corpus — permanent centroids
+    TIER2_PERCENT = 0.15    # 15% of corpus — adaptive working set
 
-    # TIER 2: Dynamic (learning space)
-    TIER2_CAPACITY = 3000  # Scaled for 171K-doc datasets (~1.7% of corpus)
-
-    # TIER 3: Cloud (full dataset)
-    # ~211,000 vectors (~850 MB on Qdrant)
+    # Fallback fixed capacities (used when corpus size is unknown at init)
+    # These are overridden by percentage-based sizing at runtime.
+    TIER1_SIZE = 3000  # Will be overridden by TIER1_PERCENT * corpus_size
+    TIER2_CAPACITY = 15000  # Will be overridden by TIER2_PERCENT * corpus_size
 
     # ═══════════════════════════════════════════════════════════
     # BENCHMARK SETTINGS
@@ -146,21 +148,19 @@ def validate_config():
     if "your-api-key" in config.QDRANT_API_KEY:
         errors.append("[X] QDRANT_API_KEY not set in .env")
 
-    # Check storage
-    total_capacity = config.TIER1_SIZE + config.TIER2_CAPACITY
-    estimated_mb = total_capacity * config.EMBEDDING_DIM * 4 / (1024**2)
-
+    # Per §22.6: Display percentage-based sizing (actual sizes computed at runtime)
     print("=" * 70)
-    print("STORAGE CONFIGURATION")
+    print("STORAGE CONFIGURATION (percentage-based, per §22.6)")
     print("=" * 70)
     print(
-        f"TIER 1 (Permanent): {config.TIER1_SIZE:,} vectors (~{config.TIER1_SIZE * 1.5 / 1000:.0f} MB)"
+        f"TIER 1 (Permanent): {config.TIER1_PERCENT*100:.0f}% of corpus "
+        f"(fallback: {config.TIER1_SIZE:,} vectors)"
     )
     print(
-        f"TIER 2 (Dynamic):   {config.TIER2_CAPACITY:,} capacity (~{config.TIER2_CAPACITY * 1.5 / 1000:.0f} MB)"
+        f"TIER 2 (Dynamic):   {config.TIER2_PERCENT*100:.0f}% of corpus "
+        f"(fallback: {config.TIER2_CAPACITY:,} capacity)"
     )
-    print(f"Total Local:        ~{estimated_mb:.0f} MB")
-    print(f"With Quantization:  ~{estimated_mb * 0.6:.0f} MB (40% savings)")
+    print("  NOTE: Actual sizes computed from corpus metadata at runtime.")
     print("=" * 70)
 
     if errors:

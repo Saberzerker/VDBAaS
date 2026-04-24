@@ -145,8 +145,8 @@ class HybridVDBBenchmark:
         print(f"Variant:          {self.variant}")
         print(f"Total Queries:    {self.num_queries:,}")
         print(f"\nStorage Configuration:")
-        print(f"  TIER 1 (Perm):  {benchmark_config.TIER1_SIZE:,} docs")
-        print(f"  TIER 2 (Dyn):   {benchmark_config.TIER2_CAPACITY:,} capacity")
+        print(f"  TIER 1 (Perm):  {benchmark_config.TIER1_SIZE:,} docs ({benchmark_config.TIER1_PERCENT*100:.0f}% of corpus)")
+        print(f"  TIER 2 (Dyn):   {benchmark_config.TIER2_CAPACITY:,} capacity ({benchmark_config.TIER2_PERCENT*100:.0f}% of corpus)")
         print(f"  TIER 3 (Cloud): configured Qdrant collection")
 
         if self.test_mode == "full":
@@ -199,7 +199,35 @@ class HybridVDBBenchmark:
 
         # Create middleware config
         config = Config()
-        config.DYNAMIC_LAYER_CAPACITY = benchmark_config.TIER2_CAPACITY
+
+        # Per §22.6: Compute tier capacities from corpus size using percentage-based sizing.
+        # Tier 1 = 1% of corpus, Tier 2 = 5% of corpus.
+        # This ensures bounded hybrid retrieval across datasets of any size.
+        corpus_size = 0
+        if self.workload_dir:
+            metadata_path = self.workload_dir / "metadata.json"
+            if metadata_path.exists():
+                import json as _json
+                with metadata_path.open("r", encoding="utf-8") as _f:
+                    workload_meta = _json.load(_f)
+                corpus_size = int(workload_meta.get("corpus_count", 0))
+
+        if corpus_size > 0:
+            tier1_size = max(10, int(corpus_size * benchmark_config.TIER1_PERCENT))
+            tier2_capacity = max(50, int(corpus_size * benchmark_config.TIER2_PERCENT))
+            print(f"[VDB] Corpus size: {corpus_size:,} docs")
+            print(f"[VDB] Tier 1 ({benchmark_config.TIER1_PERCENT*100:.0f}%): {tier1_size:,} vectors")
+            print(f"[VDB] Tier 2 ({benchmark_config.TIER2_PERCENT*100:.0f}%): {tier2_capacity:,} vectors")
+        else:
+            # Fallback to fixed sizes when corpus size unknown
+            tier1_size = benchmark_config.TIER1_SIZE
+            tier2_capacity = benchmark_config.TIER2_CAPACITY
+            print(f"[VDB] Corpus size unknown, using fixed capacities")
+            print(f"[VDB] Tier 1: {tier1_size:,} vectors (fixed)")
+            print(f"[VDB] Tier 2: {tier2_capacity:,} vectors (fixed)")
+
+        config.PERMANENT_LAYER_CAPACITY = tier1_size
+        config.DYNAMIC_LAYER_CAPACITY = tier2_capacity
         config.BASE_LAYER_PATH = str(benchmark_config.PERMANENT_DIR)
         config.DYNAMIC_LAYER_PATH = str(benchmark_config.DYNAMIC_DIR)
         config.PREFETCH_ENABLED = benchmark_config.PREFETCH_ENABLED
@@ -253,24 +281,44 @@ class HybridVDBBenchmark:
 
         # Per cross-encoder re-ranker: pre-load corpus texts into router
         # so _get_doc_texts() never needs cloud roundtrips for re-ranking.
+        # Bug 6 fix: also load when workload_dir is None (non-manifest mode).
+        corpus_path = None
         if self.workload_dir:
             corpus_path = self.workload_dir / "corpus.jsonl"
-            if corpus_path.exists():
-                import json as _json
+        else:
+            # Fallback: infer workload dir from collection name
+            # e.g. "hybrid_vdb_beir_nfcorpus" -> "beir/nfcorpus"
+            _coll = self.collection_name or ""
+            for _dataset in ["nfcorpus", "scifact", "trec-covid"]:
+                if _dataset in _coll:
+                    corpus_path = (
+                        benchmark_config.BENCHMARK_DIR
+                        / "workloads"
+                        / "beir"
+                        / _dataset
+                        / "corpus.jsonl"
+                    )
+                    break
 
-                doc_texts = {}
-                with corpus_path.open("r", encoding="utf-8") as _f:
-                    for _line in _f:
-                        _line = _line.strip()
-                        if not _line:
-                            continue
-                        _rec = _json.loads(_line)
-                        _doc_id = str(_rec.get("doc_id") or _rec.get("_id", ""))
-                        _text = _rec.get("text", "")
-                        if _doc_id and _text:
-                            doc_texts[_doc_id] = _text
-                self.router.set_doc_texts(doc_texts)
-                print(f"[VDB] Pre-loaded {len(doc_texts)} corpus texts for re-ranker")
+        if corpus_path and corpus_path.exists():
+            import json as _json
+
+            doc_texts = {}
+            with corpus_path.open("r", encoding="utf-8") as _f:
+                for _line in _f:
+                    _line = _line.strip()
+                    if not _line:
+                        continue
+                    _rec = _json.loads(_line)
+                    _doc_id = str(_rec.get("doc_id") or _rec.get("_id", ""))
+                    _text = _rec.get("text", "")
+                    if _doc_id and _text:
+                        doc_texts[_doc_id] = _text
+            self.router.set_doc_texts(doc_texts)
+            print(f"[VDB] Pre-loaded {len(doc_texts)} corpus texts for re-ranker")
+        else:
+            print(f"[VDB] WARNING: No corpus texts loaded for re-ranker. "
+                  f"Local serving will be disabled (corpus_path={corpus_path}).")
 
         print("[VDB] System initialized")
         print(f"[VDB] Permanent dir:   {self.permanent_dir}")
@@ -450,6 +498,10 @@ class HybridVDBBenchmark:
                 "cache_duplicate_skip_count": result.get(
                     "cache_duplicate_skip_count", 0
                 ),
+                # Per §22 Step 1: split skip diagnostics
+                "cache_id_skip_count": result.get("cache_id_skip_count", 0),
+                "cache_tier1_skip_count": result.get("cache_tier1_skip_count", 0),
+                "cache_neighborhood_skip_count": result.get("cache_neighborhood_skip_count", 0),
                 "cache_insert_failed_count": result.get("cache_insert_failed_count", 0),
                 "local_confident_hit": result.get("local_confident_hit"),
                 "session_id": metadata.get("session_id"),
@@ -459,10 +511,22 @@ class HybridVDBBenchmark:
                 # Per §19.1: Three prediction metrics tracked per-query
                 "prediction_hit": result.get("prediction_hit", False),
                 "served_locally": result.get("served_locally", False),
-                # Per §19.1 diagnostic: reranker gate values
+                # Per §19.1 diagnostic: reranker gate values (Phase 5: now hybrid gate)
                 "reranker_best_relevance": result.get("reranker_best_relevance"),
                 "reranker_passed_count": result.get("reranker_passed_count", 0),
                 "reranker_total_count": result.get("reranker_total_count", 0),
+                # Per Phase 5: hybrid gate diagnostics
+                "gate_signal": result.get("gate_signal"),
+                "gate_threshold": result.get("gate_threshold"),
+                "gate_best_cosine": result.get("gate_best_cosine"),
+                "gate_best_bm25_raw": result.get("gate_best_bm25_raw"),
+                "gate_best_bm25_norm": result.get("gate_best_bm25_norm"),
+                "gate_alpha": result.get("gate_alpha"),
+                # Per Phase 5.7: shadow probe calibration diagnostics
+                "calibration_phase": result.get("calibration_phase"),
+                "shadow_probe": result.get("shadow_probe"),
+                "calibration_served_cloud": result.get("calibration_served_cloud"),
+                "calibration_fallback": result.get("calibration_fallback"),
             }
 
             # Per Tier 2 hit decomposition: count predictive vs reactive hits
@@ -556,6 +620,25 @@ class HybridVDBBenchmark:
                         for row in self.results["per_query"]
                     )
                 ),
+                # Per §22 Step 1: split skip diagnostics
+                "dynamic_id_skips_total": int(
+                    sum(
+                        row.get("cache_id_skip_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
+                "dynamic_tier1_skips_total": int(
+                    sum(
+                        row.get("cache_tier1_skip_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
+                "dynamic_neighborhood_skips_total": int(
+                    sum(
+                        row.get("cache_neighborhood_skip_count", 0) or 0
+                        for row in self.results["per_query"]
+                    )
+                ),
                 "dynamic_insert_failures_total": int(
                     sum(
                         row.get("cache_insert_failed_count", 0) or 0
@@ -580,6 +663,27 @@ class HybridVDBBenchmark:
                     )
                     / len(self.results["per_query"]) * 100
                     if self.results["per_query"] else 0.0
+                ),
+                # Per Phase 5.7: calibration diagnostics
+                "calibration_cold_queries": int(
+                    sum(1 for r in self.results["per_query"]
+                        if r.get("calibration_phase") == "cold")
+                ),
+                "calibration_warmup_queries": int(
+                    sum(1 for r in self.results["per_query"]
+                        if r.get("calibration_phase") == "warmup")
+                ),
+                "calibration_steady_queries": int(
+                    sum(1 for r in self.results["per_query"]
+                        if r.get("calibration_phase") == "steady")
+                ),
+                "calibration_shadow_probes": int(
+                    sum(1 for r in self.results["per_query"]
+                        if r.get("shadow_probe") is True)
+                ),
+                "calibration_cloud_served": int(
+                    sum(1 for r in self.results["per_query"]
+                        if r.get("calibration_served_cloud") is True)
                 ),
             }
         )
@@ -683,6 +787,15 @@ class HybridVDBBenchmark:
                 f"  — predicted AND served from Tier 2"
             )
 
+        # Per Phase 5.7: calibration diagnostics
+        if metrics.get("calibration_cold_queries", 0) > 0 or metrics.get("calibration_shadow_probes", 0) > 0:
+            print("\nCALIBRATION (Phase 5.7):")
+            print(f"  Cold queries (cloud-served): {metrics.get('calibration_cold_queries', 0)}")
+            print(f"  Warmup queries:              {metrics.get('calibration_warmup_queries', 0)}")
+            print(f"  Steady queries:             {metrics.get('calibration_steady_queries', 0)}")
+            print(f"  Shadow probes:               {metrics.get('calibration_shadow_probes', 0)}")
+            print(f"  Cloud-served (cold start):   {metrics.get('calibration_cloud_served', 0)}")
+
         if len(self.results["cache_snapshots"]) > 0:
             final_cache = self.results["cache_snapshots"][-1]
 
@@ -745,6 +858,8 @@ class HybridVDBBenchmark:
             "embedding_model": benchmark_config.EMBEDDING_MODEL,
             "tier1_size": benchmark_config.TIER1_SIZE,
             "tier2_capacity": benchmark_config.TIER2_CAPACITY,
+            "tier1_percent": benchmark_config.TIER1_PERCENT,
+            "tier2_percent": benchmark_config.TIER2_PERCENT,
             "top_k": self.top_k,
             "timestamp": time.time(),
         }

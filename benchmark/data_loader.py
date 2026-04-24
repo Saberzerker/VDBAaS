@@ -42,7 +42,7 @@ class DataLoader:
             cache_folder=str(benchmark_config.MODEL_CACHE_DIR),
         )
 
-        print(f"[DATA] ✅ Model loaded ({benchmark_config.EMBEDDING_DIM}D)")
+        print(f"[DATA] OK Model loaded ({benchmark_config.EMBEDDING_DIM}D)")
 
     def load_dataset(self, use_cache: bool = True) -> "Dataset":
         """
@@ -68,7 +68,7 @@ class DataLoader:
             ),
         )
 
-        print(f"[DATA] ✅ Loaded {len(self.dataset):,} documents")
+        print(f"[DATA] OK Loaded {len(self.dataset):,} documents")
 
         return self.dataset
 

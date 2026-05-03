@@ -195,6 +195,28 @@ class StorageEngine:
         """Count vectors in permanent layer."""
         return sum(p["nvectors"] for p in self.permanent_partitions)
 
+    def get_permanent_vectors(self) -> Optional[np.ndarray]:
+        """Reconstruct all Tier 1 vectors from FAISS partitions.
+
+        Returns:
+            (n, d) float32 array of all permanent vectors, or None if empty.
+        """
+        if not self.permanent_partitions:
+            return None
+        all_vectors = []
+        for partition in self.permanent_partitions:
+            index = partition["index"]
+            n = index.ntotal
+            if n == 0:
+                continue
+            vectors = np.zeros((n, self.dimension), dtype="float32")
+            for i in range(n):
+                vectors[i] = index.reconstruct(i)
+            all_vectors.append(vectors)
+        if not all_vectors:
+            return None
+        return np.vstack(all_vectors)
+
     def _normalize_partition_path(self, partition_path: str) -> str:
         """Normalize stored partition paths so relative and absolute forms match."""
         path = Path(partition_path)

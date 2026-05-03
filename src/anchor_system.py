@@ -37,20 +37,15 @@ Date: 2026-04-19
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from src.config import (
-    ANCHOR_WEAK_THRESHOLD,
-    ANCHOR_MEDIUM_THRESHOLD,
-    ANCHOR_STRONG_THRESHOLD,
-    ANCHOR_PERMANENT_THRESHOLD,
     PREDICTION_SIMILARITY_THRESHOLD,
     PREFETCH_K,
-    VECTOR_DIMENSION,
 )
 from src.markov_transitions import MarkovTransitionMatrix
 
@@ -62,8 +57,10 @@ STRONG_ANCHOR_HIT_RATE = 0.25
 PERMANENT_ANCHOR_MIN_ATTEMPTS = 50
 PERMANENT_ANCHOR_HIT_RATE = 0.40
 
-# Default epsilon for belongs_to() — will be overridden by Tier 1 density
+# Default epsilon for belongs_to() — will be overridden by configure_from_corpus_shape()
 DEFAULT_EPSILON = 0.05
+# Default max_radius — will be overridden by configure_from_corpus_shape()
+DEFAULT_MAX_RADIUS = 0.12
 
 # Per query-count exponential decay
 # lambda^Delta_q: lambda=0.95 means 5% decay per query gap
@@ -157,12 +154,16 @@ class AnchorSystem:
         self.global_query_count = 0
         self.lock = threading.Lock()
 
-        # Per Tier 1 density epsilon: set externally via set_epsilon()
+        # Per Tier 1 density epsilon: set externally via configure_from_corpus_shape()
         self._epsilon = DEFAULT_EPSILON
 
         # Per radius cap: maximum basin radius (prevents single mega-anchor)
-        # TREC-COVID inter-query dist ~0.17-0.24; cap at 0.12 to separate subtopics
-        self._max_radius = 0.12
+        # Overridden by configure_from_corpus_shape() from corpus inter-query distances
+        self._max_radius = DEFAULT_MAX_RADIUS
+
+        # Per check #7: prediction matching threshold, corpus-adaptive.
+        # Default from config; overridden by configure_from_corpus_shape().
+        self._prediction_threshold = PREDICTION_SIMILARITY_THRESHOLD
 
         # Per Phase 3: Markov transition matrix for anchor prediction
         self.markov = MarkovTransitionMatrix()
@@ -182,6 +183,171 @@ class AnchorSystem:
         """
         self._epsilon = epsilon
         logger.info(f"[ANCHORS] Epsilon set to {epsilon:.4f} (from Tier 1 density)")
+
+    def set_max_radius(self, max_radius: float):
+        """Set maximum anchor basin radius.
+
+        Per corpus shape profile: max_radius should cover the typical
+        inter-query distance in the corpus embedding space.
+        NFCorpus mean dist=0.178 → max_radius >= 0.20
+        TREC-COVID mean dist=0.128 → max_radius >= 0.15
+        SciFact mean dist=0.059 → max_radius >= 0.10
+        """
+        self._max_radius = max_radius
+        logger.info(f"[ANCHORS] Max radius set to {max_radius:.4f}")
+
+    def configure_from_corpus_shape(
+        self,
+        tier1_vectors: Optional[np.ndarray] = None,
+        query_vectors: Optional[np.ndarray] = None,
+        query_corpus_distances: Optional[np.ndarray] = None,
+        session_ids: Optional[List[str]] = None,
+    ):
+        """Auto-configure epsilon and max_radius from corpus geometry.
+
+        Per anchor policy: epsilon and max_radius must be derived from the
+        actual embedding space, not hardcoded. The previous DEFAULT_EPSILON=0.05
+        and MAX_RADIUS=0.12 caused anchors to be inert on NFCorpus (mean dist=0.178)
+        and TREC-COVID (mean dist=0.128).
+
+        Derivation:
+          - If session_ids provided (session-ordered workload):
+            epsilon = P75 of within-session query distances (topic coherence)
+            This creates topic-specific anchors that don't merge into mega-anchors.
+          - Otherwise (static workload):
+            epsilon = P75 of Tier 1 intra-distances (corpus diversity)
+          max_radius = max(
+              p95 of query-corpus distances,  # anchors must cover typical query range
+              p75 of Tier 1 intra-distances * 1.5,  # scale up for safety
+              0.10  # absolute floor
+          )
+
+        Based on: QReCC analysis showing P75 within-session dist=0.1954 vs
+        P25 across-session dist=0.2716. Epsilon must be below the across-session
+        gap to create topic-specific anchors.
+
+        Args:
+            tier1_vectors: (n, d) array of Tier 1 medoid vectors. Used for epsilon.
+            query_vectors: (m, d) array of query embeddings. Used for max_radius.
+            query_corpus_distances: (m,) array of mean query-corpus cosine distances.
+                If provided, overrides query_vectors for max_radius computation.
+            session_ids: Optional list of session IDs per query. When provided,
+                epsilon is computed from within-session distances instead of
+                Tier 1 inter-distances. This is critical for session-ordered
+                workloads where topic coherence differs from corpus diversity.
+        """
+        # --- Epsilon from within-session distances (session-ordered) ---
+        # Per mega-anchor fix: Tier 1 inter-distances measure corpus diversity,
+        # not topic coherence. For session workloads, within-session distances
+        # are the right signal for anchor basin size.
+        if session_ids is not None and query_vectors is not None and len(session_ids) == len(query_vectors):
+            within_dists = []
+            session_groups = {}
+            for idx, sid in enumerate(session_ids):
+                session_groups.setdefault(sid, []).append(idx)
+
+            for sid, indices in session_groups.items():
+                if len(indices) < 2:
+                    continue
+                session_vecs = query_vectors[indices]
+                # Normalize
+                norms = np.linalg.norm(session_vecs, axis=1, keepdims=True)
+                norms = np.maximum(norms, 1e-10)
+                session_norm = session_vecs / norms
+                # Pairwise cosine distances within session
+                sim = session_norm @ session_norm.T
+                dist = 1.0 - sim
+                # Upper triangle only (avoid self-match and double-counting)
+                for i in range(len(indices)):
+                    for j in range(i + 1, len(indices)):
+                        within_dists.append(dist[i, j])
+
+            if within_dists:
+                within_dists = np.array(within_dists)
+                epsilon = float(np.percentile(within_dists, 75))
+                epsilon = max(epsilon, 0.02)  # floor at 0.02
+                self.set_epsilon(epsilon)
+                # Per mega-anchor fix: max_radius from within-session P95.
+                # For session workloads, max_radius should bound anchor basins
+                # to within-topic range, not across-topic range.
+                max_radius_session = float(np.percentile(within_dists, 95))
+                max_radius_session = max(max_radius_session, 0.10)  # absolute floor
+                self.set_max_radius(max_radius_session)
+                logger.info(
+                    f"[ANCHORS] Session-aware epsilon: {epsilon:.4f} "
+                    f"(P75 of {len(within_dists)} within-session distances, "
+                    f"{len(session_groups)} sessions, "
+                    f"mean={within_dists.mean():.4f}, P50={np.percentile(within_dists, 50):.4f})"
+                )
+                logger.info(
+                    f"[ANCHORS] Session-aware max_radius: {max_radius_session:.4f} "
+                    f"(P95 of within-session distances)"
+                )
+            else:
+                logger.warning(
+                    "[ANCHORS] No within-session pairs for epsilon, falling back to T1"
+                )
+
+        # --- Epsilon from Tier 1 k-NN distances (fallback / static workload) ---
+        if self._epsilon == 0.05 and tier1_vectors is not None and len(tier1_vectors) >= 2:
+            # Only compute if session-aware epsilon wasn't set above
+            n = len(tier1_vectors)
+            k = min(10, max(2, int(np.sqrt(n))))
+            norms = np.linalg.norm(tier1_vectors, axis=1, keepdims=True)
+            norms = np.maximum(norms, 1e-10)
+            normalized = tier1_vectors / norms
+            sim_matrix = normalized @ normalized.T
+            dist_matrix = 1.0 - sim_matrix
+            np.fill_diagonal(dist_matrix, np.inf)
+            knn_dists = np.sort(dist_matrix, axis=1)[:, :k]
+            epsilon = float(np.percentile(knn_dists, 75))
+            epsilon = max(epsilon, 0.02)
+            self.set_epsilon(epsilon)
+        elif self._epsilon == 0.05:
+            logger.warning(
+                "[ANCHORS] No Tier 1 vectors for epsilon computation, using default"
+            )
+
+        # --- Max radius from query-corpus distances ---
+        # Per mega-anchor fix: skip if session-aware max_radius was already set
+        # (within the session_ids block above). Session-aware max_radius uses
+        # P95 of within-session distances, which is the correct bound for
+        # topic-specific anchors. Check if max_radius was already overridden
+        # by comparing against the default value.
+        _DEFAULT_MAX_RADIUS = 0.12  # Must match DEFAULT_MAX_RADIUS at module level
+        if self._max_radius == _DEFAULT_MAX_RADIUS and query_corpus_distances is not None and len(query_corpus_distances) > 0:
+            # Default value still set — session-aware didn't override
+            max_radius = float(np.percentile(query_corpus_distances, 95))
+            max_radius = max(max_radius, 0.10)  # absolute floor
+            self.set_max_radius(max_radius)
+        elif self._max_radius == _DEFAULT_MAX_RADIUS and query_vectors is not None and tier1_vectors is not None and len(tier1_vectors) >= 2:
+            norms_t1 = np.linalg.norm(tier1_vectors, axis=1, keepdims=True)
+            norms_t1 = np.maximum(norms_t1, 1e-10)
+            t1_norm = tier1_vectors / norms_t1
+            norms_q = np.linalg.norm(query_vectors, axis=1, keepdims=True)
+            norms_q = np.maximum(norms_q, 1e-10)
+            q_norm = query_vectors / norms_q
+            sim_q_t1 = q_norm @ t1_norm.T
+            max_sim = np.max(sim_q_t1, axis=1)
+            min_dist = 1.0 - max_sim
+            max_radius = float(np.percentile(min_dist, 95))
+            max_radius = max(max_radius, 0.10)
+            self.set_max_radius(max_radius)
+        elif self._max_radius == _DEFAULT_MAX_RADIUS:
+            logger.warning(
+                "[ANCHORS] No query-corpus distances for max_radius, using default"
+            )
+
+        # --- Prediction threshold from query-T1 similarity distribution ---
+        if query_corpus_distances is not None and len(query_corpus_distances) > 0:
+            q_corpus_sim = 1.0 - query_corpus_distances
+            pred_threshold = float(np.percentile(q_corpus_sim, 25))
+            pred_threshold = max(0.70, min(pred_threshold, 0.95))
+            self._prediction_threshold = pred_threshold
+            logger.info(
+                f"[ANCHORS] Prediction threshold set to {pred_threshold:.4f} "
+                f"(p25 of query-T1 sim, was {PREDICTION_SIMILARITY_THRESHOLD})"
+            )
 
     # ═══════════════════════════════════════════════════════════
     # ANCHOR CREATION & UPDATE
@@ -276,10 +442,13 @@ class AnchorSystem:
             anchor.centroid = anchor.centroid / norm
 
         # Update radius: max cosine distance from updated centroid
-        # Per radius cap: limit basin growth to prevent single mega-anchor
-        MAX_RADIUS = 0.12  # TREC-COVID inter-query dist ~0.17-0.24
+        # Per mega-anchor fix: radius is diagnostic-only, capped at epsilon.
+        # It does NOT affect matching — find_matching_anchor() uses epsilon-only.
+        # Radius is kept for diagnostics (avg_radius in stats) and potential
+        # future use in basin visualization, but anchor assignment is purely
+        # epsilon-gated: dist(query, centroid) <= epsilon → absorb, else → new anchor.
         dist = self._cosine_distance(query_vector, anchor.centroid)
-        anchor.radius = min(max(anchor.radius, dist), MAX_RADIUS)
+        anchor.radius = min(max(anchor.radius, dist), self._epsilon)
 
         # Per Phase 3: update Markov centroid after absorption
         self.markov.update_anchor_centroid(anchor_id, anchor.centroid)
@@ -298,52 +467,55 @@ class AnchorSystem:
     ) -> bool:
         """Check if query falls within anchor's semantic basin.
 
-        Per THEORY.md §Q1:
-          belongs_to(anchor, query_vector, epsilon) =
-            cosine_dist(query_vector, anchor.centroid) <= anchor.radius + epsilon
-
-        Per radius cap fix: effective threshold = min(radius + epsilon, max_radius).
-        Epsilon from Tier 1 density can be large (~0.4) for random Tier 1 samples,
-        which would collapse all queries into one anchor. The cap prevents this.
+        Per mega-anchor fix: uses epsilon-only threshold (not radius + epsilon).
+        A query belongs to an anchor if it's within epsilon of the centroid.
+        Radius is tracked for diagnostics but doesn't expand the basin.
         """
         if anchor_id not in self.anchors:
             return False
 
         anchor = self.anchors[anchor_id]
         eps = epsilon if epsilon is not None else self._epsilon
-        # Per radius cap: total threshold must not exceed max_radius
-        effective_threshold = min(anchor.radius + eps, self._max_radius)
         dist = self._cosine_distance(query_vector, anchor.centroid)
-        return dist <= effective_threshold
+        return dist <= eps
 
     def find_matching_anchor(
         self, query_vector: np.ndarray
     ) -> Optional[int]:
         """Find the anchor whose basin contains this query vector.
 
+        Per mega-anchor fix: competitive assignment with minimum distance check.
+        Returns anchor_id of best-matching anchor ONLY if the query is within
+        epsilon of the anchor's centroid. If the closest anchor is farther than
+        epsilon, returns None (triggering new anchor creation).
+
+        This prevents a single anchor from absorbing all queries — only queries
+        genuinely within the anchor's topic neighborhood are absorbed.
+
         Returns anchor_id of best-matching anchor, or None.
-        Ties broken by smallest distance to centroid (tightest basin).
-        Per radius cap: effective threshold = min(radius + epsilon, max_radius).
         """
         best_id = None
         best_dist = float('inf')
 
         for anchor_id, anchor in self.anchors.items():
-            eps = self._epsilon
-            effective_threshold = min(anchor.radius + eps, self._max_radius)
             dist = self._cosine_distance(query_vector, anchor.centroid)
-            if dist <= effective_threshold and dist < best_dist:
+            if dist < best_dist:
                 best_dist = dist
                 best_id = anchor_id
 
-        # Per Phase 3: record transition for matched anchor
-        if best_id is not None:
+        # Per mega-anchor fix: competitive assignment.
+        # Only absorb if query is within epsilon of the closest anchor centroid.
+        # If the closest anchor is farther than epsilon, create a new anchor.
+        if best_id is not None and best_dist <= self._epsilon:
+            # Per Phase 3: record transition for matched anchor
             if self._last_anchor_id is not None and self._last_anchor_id != best_id:
                 self.markov.record_transition(self._last_anchor_id, best_id)
             self._last_anchor_id = best_id
             self.markov.set_last_anchor(best_id)
+            return best_id
 
-        return best_id
+        # Query is outside all anchor basins — will trigger new anchor creation
+        return None
 
     # ═══════════════════════════════════════════════════════════
     # PREDICTION GENERATION (PLACEHOLDER — Markov replaces in Phase 3)
@@ -358,12 +530,20 @@ class AnchorSystem:
         query_num: int = 0,
     ) -> List[np.ndarray]:
         """
-        Generate centroid-guided noise predictions (placeholder for Markov).
+        Generate predictions using Markov transitions first, centroid-noise fallback.
 
-        Per Phase 2: predictions explore around anchor centroid with noise.
-        Phase 3 will replace this with Markov transition predictions.
+        Per Bug #3 fix: previous implementation used pure random noise
+        (centroid + Gaussian) which never matched queries (PREDICTION_SIMILARITY_THRESHOLD=0.85
+        unreachable with noise_scale=0.15 in 768D). Now uses:
 
-        Falls back to random walk if anchor not found.
+        1. Markov-first: predict_next_vectors() returns centroids of likely
+           next anchors, weighted by transition probability. These are REAL
+           query regions the system has already seen — high match probability.
+        2. Centroid-guided fallback: when Markov has no transitions (cold start),
+           interpolate between anchor centroid and cluster centroid with noise.
+
+        Based on: Markov prefetch [Cortex, arXiv 2025]; Laplace-smoothed
+        transitions with semantic prior (THEORY.md §Q2).
         """
         if anchor_id not in self.anchors:
             logger.warning(f"[ANCHORS] Anchor #{anchor_id} not found")
@@ -374,6 +554,36 @@ class AnchorSystem:
 
         predictions = []
 
+        # ─── TIER 1: Markov-informed predictions ───
+        markov_preds = self.markov.predict_next_vectors(anchor_id, top_k=count)
+        if markov_preds:
+            for pred_centroid, prob in markov_preds:
+                predictions.append(pred_centroid)
+            logger.info(
+                f"[PREDICTIONS] Generated {len(predictions)} Markov predictions "
+                f"from anchor #{anchor_id}"
+            )
+            # Pad with centroid-interpolated if fewer than count
+            while len(predictions) < count:
+                # Interpolate toward highest-prob Markov target
+                top_target = markov_preds[0][0]
+                alpha = np.random.uniform(0.3, 0.7)
+                interp = alpha * top_target + (1 - alpha) * anchor_vec
+                norm = np.linalg.norm(interp)
+                if norm > 0:
+                    interp = interp / norm
+                predictions.append(interp)
+
+            anchor.predictions = predictions[:count]
+            return predictions[:count]
+
+        # ─── TIER 2: Centroid-guided noise (cold start fallback) ───
+        # Per check #2: noise_scale is corpus-adaptive. Default parameter
+        # is overridden by the caller (router passes NOISE_SCALE_COLD/WARMUP).
+        # But even the caller's value should scale with the embedding space.
+        # Scale noise proportionally to epsilon (corpus-adaptive measure).
+        adaptive_noise = max(noise_scale, self._epsilon * 0.5)
+
         if centroid is not None:
             # Centroid-guided: interpolate between anchor and cluster centroid
             total_predictions = anchor.hits + anchor.misses
@@ -382,7 +592,7 @@ class AnchorSystem:
 
             for i in range(count):
                 pred = momentum * centroid + (1 - momentum) * anchor_vec
-                noise = np.random.normal(0, noise_scale, pred.shape)
+                noise = np.random.normal(0, adaptive_noise, pred.shape)
                 pred = pred + noise
                 norm = np.linalg.norm(pred)
                 if norm > 0:
@@ -390,12 +600,13 @@ class AnchorSystem:
                 predictions.append(pred)
 
             logger.debug(
-                f"[PREDICTIONS] Generated {count} centroid predictions (momentum={momentum:.2f})"
+                f"[PREDICTIONS] Generated {count} centroid predictions (momentum={momentum:.2f}, "
+                f"noise={adaptive_noise:.3f})"
             )
         else:
-            # Random walk around anchor centroid
+            # Random walk around anchor centroid (last resort)
             for i in range(count):
-                noise = np.random.normal(0, noise_scale * 2, anchor_vec.shape)
+                noise = np.random.normal(0, adaptive_noise * 2, anchor_vec.shape)
                 pred = anchor_vec + noise
                 norm = np.linalg.norm(pred)
                 if norm > 0:
@@ -473,7 +684,7 @@ class AnchorSystem:
                     best_anchor_id = pending.anchor_id
                     best_match = pred_id
 
-            if best_similarity >= PREDICTION_SIMILARITY_THRESHOLD:
+            if best_similarity >= self._prediction_threshold:
                 logger.info(
                     f"[MATCH] Query matched prediction #{best_pred_id} "
                     f"from Anchor #{best_anchor_id} (sim={best_similarity:.3f})"
@@ -701,6 +912,8 @@ class AnchorSystem:
             "total_misses": total_predictions - total_hits,
             "avg_radius": total_radius / n,
             "epsilon": self._epsilon,
+            "max_radius": self._max_radius,
+            "prediction_threshold": self._prediction_threshold,
             "markov": self.markov.get_stats(),
         }
 

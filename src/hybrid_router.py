@@ -21,7 +21,6 @@ Date: 2025-11-30 (PARALLEL SEARCH OPTIMIZATION)
 """
 
 import numpy as np
-import os
 import time
 import logging
 from typing import Dict, List, Optional, Tuple
@@ -43,9 +42,6 @@ from src.config import (
     NEIGHBORHOOD_THRESHOLD_ADMISSION,
     NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP,
     NEIGHBORHOOD_THRESHOLD_PREFETCH_ADMISSION,
-    GATE_ALPHA,
-    GATE_INITIAL_THRESHOLD,
-    GATE_PRECISION_WINDOW,
 )
 from src.config import COLD_START_QUERIES, WARMUP_QUERIES
 from src.config import NOISE_SCALE_COLD, NOISE_SCALE_WARMUP
@@ -159,11 +155,11 @@ class HybridRouter:
         )
 
         logger.info("[ROUTER] âœ… Three-tier hybrid router initialized")
-        logger.info(f"[ROUTER] TIER 1: Permanent (300 vectors, read-only)")
+        logger.info("[ROUTER] TIER 1: Permanent (300 vectors, read-only)")
         logger.info(
             f"[ROUTER] TIER 2: Dynamic ({DYNAMIC_LAYER_CAPACITY} vectors, learning)"
         )
-        logger.info(f"[ROUTER] TIER 3: Cloud (9,482 vectors, truth)")
+        logger.info("[ROUTER] TIER 3: Cloud (9,482 vectors, truth)")
         logger.info("[ROUTER] âš¡ Parallel tier search enabled")
         logger.info(
             f"[ROUTER] Variant: {self.routing_mode} (prefetch={self.prefetch_enabled})"
@@ -322,7 +318,9 @@ class HybridRouter:
         if VERBOSE:
             print(f"\n{'=' * 70}")
             print(f"[QUERY #{self.query_count}] {query_id}")
-            print(f'Text: "{query_text[:60]}..."')
+            # ASCII-safe truncation for Windows cp1252 console encoding
+            _safe_text = query_text[:60].encode('ascii', errors='replace').decode('ascii')
+            print(f'Text: "{_safe_text}..."')
             print(f"{'=' * 70}")
 
         result = {
@@ -553,7 +551,7 @@ class HybridRouter:
             f"[ROUTER] âŒ Local miss (checked both tiers in {total_local_latency:.1f}ms)"
         )
 
-        logger.info(f"[ROUTER] â¬†ï¸ TIER 3 fallback (cloud)")
+        logger.info("[ROUTER] â¬†ï¸ TIER 3 fallback (cloud)")
 
         try:
             tier3_start = time.time()
@@ -652,7 +650,7 @@ class HybridRouter:
                     prefetch_skipped=0,
                 )
 
-            logger.warning(f"[ROUTER] âš ï¸ OFFLINE (best local result)")
+            logger.warning("[ROUTER] âš ï¸ OFFLINE (best local result)")
             return self._finalize_result(result)
 
     def _search_parallel_hybrid(
@@ -1345,6 +1343,9 @@ class HybridRouter:
         # Only exact-ID dedup (has_dynamic_id, has_permanent_id) remains.
         effective_threshold = 1.01 if bypass_neighborhood else NEIGHBORHOOD_THRESHOLD_ADMISSION
 
+        # Per Fix 3: collect candidates for batch vector fetch
+        candidates = []
+
         for doc_id, score in zip(cloud_ids, cloud_scores):
             try:
                 doc_id = str(doc_id)
@@ -1359,32 +1360,47 @@ class HybridRouter:
                     diagnostics["cache_tier1_skip_count"] += 1
                     continue
 
-                vectors = self.cloud_vdb.get_vectors_by_ids([doc_id])
-                if not vectors:
-                    diagnostics["cache_insert_failed_count"] += 1
-                    continue
+                # Collect for batch fetch
+                candidates.append((doc_id, score))
 
-                vector = vectors[0]
-                admit_diag = self._admit_to_tier2(
-                    vector,
-                    doc_id,
-                    metadata={
-                        "source": "cloud_neighborhood",
-                        "cluster_id": cluster_id,
-                        "score": score,
-                        "weight": 2.0,
-                    },
-                    neighborhood_threshold=effective_threshold,
-                )
-                # Merge admit diagnostics, mapping neighborhood skips separately
-                diagnostics["cache_admitted_count"] += admit_diag.get("cache_admitted_count", 0)
-                diagnostics["cache_evicted_count"] += admit_diag.get("cache_evicted_count", 0)
-                diagnostics["cache_neighborhood_skip_count"] += admit_diag.get("cache_duplicate_skip_count", 0)
-                diagnostics["cache_insert_failed_count"] += admit_diag.get("cache_insert_failed_count", 0)
             except Exception as e:
                 diagnostics["cache_insert_failed_count"] += 1
-                logger.warning(f"[CACHE] Failed to cache {doc_id}: {e}")
+                logger.warning(f"[CACHE] Failed to check {doc_id}: {e}")
                 continue
+
+        # Per Fix 3 (B1/B2/B5): batch fetch all candidate vectors in ONE
+        # cloud call instead of serial per-doc fetches (was ~250ms for 5 docs).
+        # get_vectors_by_ids() now returns vectors in input order (Fix 3).
+        if candidates:
+            candidate_ids = [c[0] for c in candidates]
+            vectors = self.cloud_vdb.get_vectors_by_ids(candidate_ids)
+
+            for (doc_id, score), vector in zip(candidates, vectors):
+                try:
+                    if vector is None:
+                        diagnostics["cache_insert_failed_count"] += 1
+                        continue
+
+                    admit_diag = self._admit_to_tier2(
+                        vector,
+                        doc_id,
+                        metadata={
+                            "source": "cloud_neighborhood",
+                            "cluster_id": cluster_id,
+                            "score": score,
+                            "weight": 2.0,
+                        },
+                        neighborhood_threshold=effective_threshold,
+                    )
+                    # Merge admit diagnostics, mapping neighborhood skips separately
+                    diagnostics["cache_admitted_count"] += admit_diag.get("cache_admitted_count", 0)
+                    diagnostics["cache_evicted_count"] += admit_diag.get("cache_evicted_count", 0)
+                    diagnostics["cache_neighborhood_skip_count"] += admit_diag.get("cache_duplicate_skip_count", 0)
+                    diagnostics["cache_insert_failed_count"] += admit_diag.get("cache_insert_failed_count", 0)
+                except Exception as e:
+                    diagnostics["cache_insert_failed_count"] += 1
+                    logger.warning(f"[CACHE] Failed to cache {doc_id}: {e}")
+                    continue
 
         total_skipped = (
             diagnostics["cache_id_skip_count"]
@@ -1425,15 +1441,27 @@ class HybridRouter:
             (anchor_id, prediction_vectors) — anchor_id for tracking,
             prediction_vectors for the prefetch phase to fetch from cloud.
         """
-        # Create Anchor
-        parent_anchor_id = prediction_match[1] if prediction_match else None
-        anchor_id = self.anchor_system.create_anchor(
-            query_vector=query_vector,
-            query_id=query_id,
-            query_text=query_text,
-            parent_anchor_id=parent_anchor_id,
-            query_num=self.query_count,
-        )
+        # Per Fix 1 (A1/A2/A5): absorb-or-create anchor policy.
+        # find_matching_anchor() checks all existing basins and returns
+        # the tightest match. If found, update_anchor() absorbs the query
+        # into the existing basin (incremental centroid, radius growth).
+        # This replaces unconditional create_anchor() that produced one
+        # anchor per query (253 anchors for 323 queries, all WEAK, avg_radius=0.0).
+        # find_matching_anchor() records Markov transition internally;
+        # update_anchor() sees _last_anchor_id == anchor_id → no double-record.
+        matching_anchor = self.anchor_system.find_matching_anchor(query_vector)
+        if matching_anchor is not None:
+            self.anchor_system.update_anchor(matching_anchor, query_vector)
+            anchor_id = matching_anchor
+        else:
+            parent_anchor_id = prediction_match[1] if prediction_match else None
+            anchor_id = self.anchor_system.create_anchor(
+                query_vector=query_vector,
+                query_id=query_id,
+                query_text=query_text,
+                parent_anchor_id=parent_anchor_id,
+                query_num=self.query_count,
+            )
 
         # Determine phase and generate predictions
         phase = self._get_prefetch_phase()
@@ -1467,6 +1495,16 @@ class HybridRouter:
                     momentum=0.9,
                 )
                 predictions.append(pred_vec)
+
+        # Per Fix 2 (A3): register predictions synchronously so they are
+        # visible to check_prediction_match() on the VERY NEXT query.
+        # Previously this ran inside async _prefetch(), causing a 1-query lag
+        # where predictions were invisible to matching. register_prediction()
+        # is a dict insert (~nanoseconds), safe on sync path.
+        for pred_vec in predictions:
+            self.anchor_system.register_prediction(
+                pred_vec, anchor_id, created_query_num=self.query_count
+            )
 
         return anchor_id, predictions
 
@@ -1511,11 +1549,8 @@ class HybridRouter:
             logger.info("[PREFETCH] All predictions already cached!")
             return fetched, skipped
 
-        # Register predictions with anchor system
-        for pred_vec in predictions_to_fetch:
-            self.anchor_system.register_prediction(
-                pred_vec, anchor_id, created_query_num=self.query_count
-            )
+        # Per Fix 2 (A3): register_prediction moved to sync _predict().
+        # Predictions are already registered before this async method runs.
 
         # Parallel cloud searches for prediction vectors
         all_doc_ids = []
@@ -1561,6 +1596,8 @@ class HybridRouter:
                     }[phase]
 
                     for doc_id, vector in zip(unique_ids, vectors):
+                        if vector is None:
+                            continue  # Per Fix 3: missing vector from batch
                         if dynamic_stats["current_size"] >= dynamic_stats["capacity"]:
                             break
                         admit_diag = self._admit_to_tier2(

@@ -1,0 +1,27 @@
+﻿=== NFCorpus ===
+  cloud_only                nDCG=0.3535 MRR=0.5387 Recall=0.1706 lat=186.9ms local=0.0% t1=0.0% t2=0.0% t3=10000.0%
+  t1_plus_cloud             nDCG=0.3792 MRR=0.5300 Recall=0.1304 lat=350.8ms local=123.8% t1=123.8% t2=0.0% t3=9876.2%
+  parallel_hybrid           nDCG=0.3669 MRR=0.5173 Recall=0.1275 lat=157.6ms local=805.0% t1=216.7% t2=588.2% t3=9195.0%
+  full_hybrid               nDCG=0.1451 MRR=0.3599 Recall=0.0480 lat=2.6ms local=10000.0% t1=2136.2% t2=7863.8% t3=0.0%
+  reactive_cache            nDCG=0.1237 MRR=0.3007 Recall=0.0359 lat=2.5ms local=10000.0% t1=2662.5% t2=7337.5% t3=0.0%
+
+=== SciFact ===
+  cloud_only                nDCG=0.7274 MRR=0.6931 Recall=0.8507 lat=223.4ms local=0.0% t1=0.0% t2=0.0% t3=10000.0%
+  t1_plus_cloud             nDCG=0.6727 MRR=0.6551 Recall=0.7532 lat=252.1ms local=1833.3% t1=1833.3% t2=0.0% t3=8166.7%
+  parallel_hybrid           nDCG=0.6425 MRR=0.6246 Recall=0.7149 lat=8.8ms local=9633.3% t1=4633.3% t2=5000.0% t3=366.7%
+  full_hybrid               nDCG=0.1273 MRR=0.1372 Recall=0.1284 lat=2.7ms local=10000.0% t1=7333.3% t2=2666.7% t3=0.0%
+  reactive_cache            nDCG=0.1273 MRR=0.1372 Recall=0.1284 lat=2.8ms local=10000.0% t1=7333.3% t2=2666.7% t3=0.0%
+
+=== TREC-COVID ===
+  cloud_only                nDCG=0.7895 MRR=0.8850 Recall=0.0065 lat=174.2ms local=0.0% t1=0.0% t2=0.0% t3=10000.0%
+  parallel_hybrid           nDCG=0.5290 MRR=0.7680 Recall=0.0021 lat=48.8ms local=8600.0% t1=5800.0% t2=2800.0% t3=1400.0%
+  full_hybrid               nDCG=0.1482 MRR=0.4329 Recall=0.0009 lat=2.8ms local=10000.0% t1=9600.0% t2=400.0% t3=0.0%
+  reactive_cache            nDCG=0.3850 MRR=0.7087 Recall=0.0028 lat=2.6ms local=10000.0% t1=9600.0% t2=400.0% t3=0.0%
+
+=== QReCC ===
+  cloud_only                nDCG=0.6738 MRR=0.6426 Recall=0.7842 lat=168.3ms local=0.0% t1=0.0% t2=0.0% t3=10000.0%
+  parallel_hybrid           nDCG=0.5257 MRR=0.5100 Recall=0.6008 lat=48.3ms local=7388.7% t1=247.1% t2=7141.6% t3=2611.3%
+
+=== QReCC v1 (from compare script) ===
+  Config keys: ['test_mode', 'num_queries', 'tier1_size', 'tier2_capacity', 'top_k', 'variant', 'manifest_file', 'collection_name', 'git_sha', 'embedding_model', 'timestamp', 'permanent_dir', 'dynamic_dir']
+  Last anchor snapshot: {'query_num': 3450, 'total_anchors': 96, 'active_predictions': 8, 'anchor_types': {'weak': 61, 'medium': 0, 'strong': 27, 'permanent': 8}, 'avg_strength': 7.737431993954265, 'max_strength': 74.3778681244922, 'prediction_accuracy': 56.06382978723404, 'prediction_attempts': 1880, 'total_hits': 1054, 'total_misses': 826, 'avg_radius': '0.062358174', 'epsilon': 0.16385191679000854, 'max_radius': 0.2542060315608978, 'prediction_threshold': 0.7393624186515808, 'markov': {'n_anchors': 96, 'total_transitions': 132, 'n_source_anchors': 101, 'n_transition_pairs': 105, 'sparsity': 0.9884868421052632, 'has_prior': False}}

@@ -144,17 +144,17 @@ class HybridVDBBenchmark:
         print(f"Test Mode:        {self.test_mode.upper()}")
         print(f"Variant:          {self.variant}")
         print(f"Total Queries:    {self.num_queries:,}")
-        print(f"\nStorage Configuration:")
+        print("\nStorage Configuration:")
         print(f"  TIER 1 (Perm):  {benchmark_config.TIER1_SIZE:,} docs ({benchmark_config.TIER1_PERCENT*100:.0f}% of corpus)")
         print(f"  TIER 2 (Dyn):   {benchmark_config.TIER2_CAPACITY:,} capacity ({benchmark_config.TIER2_PERCENT*100:.0f}% of corpus)")
-        print(f"  TIER 3 (Cloud): configured Qdrant collection")
+        print("  TIER 3 (Cloud): configured Qdrant collection")
 
         if self.test_mode == "full":
             in_count = int(self.num_queries * benchmark_config.IN_DATASET_RATIO)
             edge_count = int(self.num_queries * benchmark_config.EDGE_CASE_RATIO)
             ood_count = int(self.num_queries * benchmark_config.OOD_RATIO)
 
-            print(f"\nQuery Distribution:")
+            print("\nQuery Distribution:")
             print(
                 f"  In-dataset:     {in_count} ({benchmark_config.IN_DATASET_RATIO * 100:.0f}%)"
             )
@@ -222,7 +222,7 @@ class HybridVDBBenchmark:
             # Fallback to fixed sizes when corpus size unknown
             tier1_size = benchmark_config.TIER1_SIZE
             tier2_capacity = benchmark_config.TIER2_CAPACITY
-            print(f"[VDB] Corpus size unknown, using fixed capacities")
+            print("[VDB] Corpus size unknown, using fixed capacities")
             print(f"[VDB] Tier 1: {tier1_size:,} vectors (fixed)")
             print(f"[VDB] Tier 2: {tier2_capacity:,} vectors (fixed)")
 
@@ -323,6 +323,61 @@ class HybridVDBBenchmark:
         print("[VDB] System initialized")
         print(f"[VDB] Permanent dir:   {self.permanent_dir}")
         print(f"[VDB] Dynamic dir:     {self.dynamic_dir}")
+
+    def configure_anchor_system(self, query_embeddings: np.ndarray, session_ids: Optional[List[str]] = None):
+        """Configure anchor system from corpus shape after T1 seeding.
+
+        Per Bug #1/#2 fix: epsilon and max_radius must be derived from
+        actual corpus geometry. Previous defaults (epsilon=0.05, max_radius=0.12)
+        caused anchors to be inert on NFCorpus and TREC-COVID.
+
+        Per mega-anchor fix: for session-ordered workloads, epsilon is computed
+        from within-session query distances (topic coherence) instead of Tier 1
+        inter-distances (corpus diversity). This prevents a single anchor from
+        absorbing all queries.
+
+        Computes:
+          epsilon = P75 of within-session distances (if session_ids provided)
+                   or P75 of T1 k-NN distances (fallback for static workloads)
+          max_radius = P95 of query-T1 distances (anchors must cover typical query range)
+
+        Args:
+            query_embeddings: (n_queries, d) array of query vectors.
+            session_ids: Optional list of session IDs per query. When provided,
+                epsilon is computed from within-session distances.
+        """
+
+        # Get Tier 1 vectors from local VDB
+        t1_vectors = self.local_vdb.get_permanent_vectors()
+        if t1_vectors is None or len(t1_vectors) < 2:
+            print("[ANCHOR-CFG] Not enough T1 vectors for anchor config, using defaults")
+            return
+
+        print(f"[ANCHOR-CFG] Configuring anchors from {len(t1_vectors)} T1 vectors "
+              f"and {len(query_embeddings)} queries...")
+
+        # Compute query-T1 distances for max_radius
+        norms_t1 = np.linalg.norm(t1_vectors, axis=1, keepdims=True)
+        norms_t1 = np.maximum(norms_t1, 1e-10)
+        t1_norm = t1_vectors / norms_t1
+
+        norms_q = np.linalg.norm(query_embeddings, axis=1, keepdims=True)
+        norms_q = np.maximum(norms_q, 1e-10)
+        q_norm = query_embeddings / norms_q
+
+        sim_q_t1 = q_norm @ t1_norm.T
+        max_sim = np.max(sim_q_t1, axis=1)
+        query_t1_distances = 1.0 - max_sim
+
+        self.anchor_system.configure_from_corpus_shape(
+            tier1_vectors=t1_vectors,
+            query_vectors=query_embeddings,
+            query_corpus_distances=query_t1_distances,
+            session_ids=session_ids,
+        )
+
+        print(f"[ANCHOR-CFG] epsilon={self.anchor_system._epsilon:.4f}, "
+              f"max_radius={self.anchor_system._max_radius:.4f}")
 
     def get_queries(
         self,
@@ -687,6 +742,23 @@ class HybridVDBBenchmark:
                 ),
             }
         )
+
+        # Aggregate final anchor stats into summary
+        if self.results.get("anchor_snapshots"):
+            final_snapshot = self.results["anchor_snapshots"][-1]
+            metrics["anchor_system"] = {
+                "total_anchors": final_snapshot.get("total_anchors", 0),
+                "anchor_types": final_snapshot.get("anchor_types", {}),
+                "avg_strength": final_snapshot.get("avg_strength", 0.0),
+                "max_strength": final_snapshot.get("max_strength", 0.0),
+                "avg_radius": final_snapshot.get("avg_radius", 0.0),
+                "max_radius": final_snapshot.get("max_radius", 0.0),
+                "total_hits": final_snapshot.get("total_hits", 0),
+                "total_misses": final_snapshot.get("total_misses", 0),
+                "prediction_accuracy": final_snapshot.get("prediction_accuracy", 0.0),
+                "markov": final_snapshot.get("markov", {}),
+            }
+
         self.results["summary"] = metrics
 
         # Overall performance
@@ -894,6 +966,13 @@ class HybridVDBBenchmark:
 
             # Validate labeled workload against active collection before spending minutes benchmarking.
             self.validate_labeled_workload_alignment(expected_ids)
+
+            # Per Bug #1/#2 fix: configure anchor system from corpus shape
+            # Per mega-anchor fix: pass session_ids for session-aware epsilon
+            session_ids = None
+            if query_metadata:
+                session_ids = [m.get("session_id") if m else None for m in query_metadata]
+            self.configure_anchor_system(query_embeddings, session_ids=session_ids)
 
             # Run benchmark
             self.run_benchmark(

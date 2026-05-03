@@ -49,7 +49,7 @@ class QdrantCloudClient:
                     size=self.dimension, distance=Distance.COSINE
                 ),
             )
-            print(f"[QDRANT] Collection created")
+            print("[QDRANT] Collection created")
 
     def populate_with_documents(
         self, documents: List[str], embedder: SentenceTransformer
@@ -135,13 +135,18 @@ class QdrantCloudClient:
         """
         Get vectors by IDs (batch operation).
 
-        OPTIMIZED: Single API call for multiple IDs
+        OPTIMIZED: Single API call for multiple IDs.
+
+        Per Fix 3 (B1): returns vectors IN INPUT ORDER. Qdrant retrieve()
+        returns records in arbitrary order, so we rebuild by ID mapping.
+        Missing IDs get None entries (caller must handle).
 
         Args:
             ids: List of vector IDs to fetch
 
         Returns:
-            List of numpy arrays (vectors)
+            List of numpy arrays (vectors) in same order as input ids.
+            Missing IDs produce None entries.
         """
         try:
             # BATCH RETRIEVE (single API call)
@@ -152,12 +157,20 @@ class QdrantCloudClient:
                 with_vectors=True,
             )
 
-            vectors = []
+            # Per Fix 3: build ID→vector map, then reconstruct input order.
+            # Qdrant retrieve() returns records in arbitrary order.
+            # external_doc_id() converts internal Qdrant ID back to doc ID.
+            id_to_vector = {}
             for record in records:
                 if record.vector:
-                    vectors.append(np.array(record.vector, dtype="float32"))
+                    payload = getattr(record, "payload", None) or {}
+                    ext_id = external_doc_id(record.id, payload)
+                    id_to_vector[ext_id] = np.array(record.vector, dtype="float32")
 
-            logger.debug(f"[CLOUD] Batch retrieved {len(vectors)} vectors")
+            # Reconstruct in input order; None for missing
+            vectors = [id_to_vector.get(str(doc_id)) for doc_id in ids]
+
+            logger.debug(f"[CLOUD] Batch retrieved {len(vectors)} vectors ({len(id_to_vector)} found)")
             return vectors
 
         except Exception as e:

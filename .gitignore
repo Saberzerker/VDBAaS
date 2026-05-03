@@ -1,96 +1,21 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-*.egg-info/
-*.egg
-dist/
-build/
-eggs/
-*.whl
+# Claude / tool artifacts
+.claude/
 
-# Virtual environments
-venv/
-.venv/
-env/
+# ALL datasets (critical)
+data/
 
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
-*~
+# ALL workloads (critical)
+benchmark/workloads/
 
-# OS
-.DS_Store
-Thumbs.db
-desktop.ini
+# Validation + experiment runs
+benchmark/validation_runs/
 
-# Data and models
-data/workloads/beir/trec-covid/dynamic/
-data/workloads/beir/trec-covid/permanent/
-data/workloads/beir/*/dynamic/
-data/workloads/beir/*/permanent/
-models/
-*.bin
-*.faiss
-*.index
+# Results (you already partially ignore, but better to block fully)
+benchmark/results/
 
-# Benchmark results (keep structure, ignore data)
-benchmark/results/**/*.json
-benchmark/results/**/*.csv
-benchmark/results/**/*.png
+# Any cache anywhere
+**/cache/
 
-# Logs
-*.log
-logs/
-
-# Environment
-.env
-.env.local
-credentials.json
-secrets/
-
-# Jupyter
-.ipynb_checkpoints/
-*.ipynb
-
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Qdrant
-qdrant_storage/
-
-# Graphify output
-graphify_output/
-graphify_cache/
-
-# Documentation (keep README.md, ignore others)
-docs/*.md
-!docs/README.md
-
-# Obsidian vault (managed separately)
-.obsidian/
-
-# Temporary files
-*.tmp
-*.bak
-*.swp
-
-# Large data files
-*.parquet
-*.h5
-*.hdf5
-*.npy
-*.npz
-*.pkl
-*.pickle
-
-# Corpus data (too large for git)
-corpus/
-*.jsonl.gz
-*.tar.gz
-*.zip
+# Metadata junk (optional but useful)
+**/metadata.json
+**/dataset_info.json

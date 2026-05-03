@@ -38,3 +38,7 @@ tests/
 
 # Models
 models/
+
+.env
+.venv/
+*.egg-info/

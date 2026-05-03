@@ -1,3 +1,4 @@
 benchmark/workloads/beir/trec-covid/corpus.jsonl filter=lfs diff=lfs merge=lfs -text
+data/qrecc/scai-qrecc21-training-turns.json filter=lfs diff=lfs merge=lfs -text
 *.json filter=lfs diff=lfs merge=lfs -text
 *.jsonl filter=lfs diff=lfs merge=lfs -text

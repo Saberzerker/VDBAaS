@@ -50,5 +50,7 @@ Thumbs.db
 # Symdex index
 symdex/
 
-# Papers / notes
+# Papers / notes / scratch
 paper_*.txt
+AGENTS.md
+THEORY.md

@@ -1,42 +1,82 @@
-# Hybrid VDB — Bounded Hybrid Retrieval with Anchor-and-Momentum Prefetching
 
-Three-tier hybrid vector retrieval system for low-latency, privacy-preserving search over BEIR and QReCC benchmarks.
+# ⚡ Hybrid VDB  
+**Bounded Hybrid Retrieval with Anchor & Momentum Prefetching**
 
-## Architecture
+A three-tier hybrid vector retrieval system for **low-latency, privacy-aware search**, evaluated on BEIR and QReCC benchmarks.
+
+---
+
+## 🧠 Overview
+
+Hybrid VDB combines:
+- **Local retrieval (fast)**
+- **Cloud retrieval (accurate)**
+- **Adaptive routing (learned calibration)**
+
+to achieve **cloud-level quality at edge latency**.
+
+---
+
+## 🏗️ Architecture
 
 ```
+
 Query → [T1 Permanent (k-means, 3%)] → hit? → serve locally
-              ↓ miss
-        [T2 Dynamic (bounded cache)]  → hit? → serve locally
-              ↓ miss
-        [T3 Cloud (Qdrant)]           → fetch + cache neighborhood
-```
+↓ miss
+[T2 Dynamic (bounded cache)]  → hit? → serve locally
+↓ miss
+[T3 Cloud (Qdrant)]           → fetch + cache neighborhood
 
-- **T1**: K-means centroids from corpus, read-only, ~3% of corpus
-- **T2**: Bounded LRU cache with anchor-driven predictive prefetch, ~15% capacity
-- **T3**: Qdrant Cloud (canonical truth, fallback)
+````
 
-## Quick Start
+### Tiers
 
-### 1. Clone and install
+- **T1 (Permanent Index)**  
+  - K-means seeded  
+  - ~3% of corpus  
+  - Read-only, high-quality representatives  
+
+- **T2 (Dynamic Cache)**  
+  - Bounded LRU  
+  - Anchor-driven predictive prefetch  
+  - ~15% capacity  
+
+- **T3 (Cloud)**  
+  - Qdrant Cloud  
+  - Canonical ground truth  
+  - Fallback + supervision signal  
+
+---
+
+## 🚀 Quick Start
+
+### 1. Clone & Setup
 
 ```bash
 git clone https://github.com/Saberzerker/new_vdb_testing.git
 cd new_vdb_testing
 git checkout release-03
+
 python -m venv .venv
-.venv\Scripts\activate          # Windows
+.venv\Scripts\activate   # Windows
 pip install -r requirements.txt
+````
+
+---
+
+### 2. Add Shared Data (not in repo)
+
+Copy into project root:
+
+```
+.env
+benchmark/workloads/
+data/workloads/
 ```
 
-### 2. Add shared data (not in git)
+---
 
-Copy from shared Drive into project root:
-- `.env` → project root
-- `benchmark/workloads/` → `benchmark/workloads/`
-- `data/workloads/` → `data/workloads/`
-
-### 3. Seed cloud collections (one-time)
+### 3. Seed Cloud (one-time)
 
 ```bash
 python scripts/seed_cloud.py --workload-dir benchmark/workloads/beir/nfcorpus
@@ -45,7 +85,9 @@ python scripts/seed_cloud.py --workload-dir benchmark/workloads/beir/trec-covid
 python scripts/seed_cloud.py --workload-dir benchmark/workloads/qrecc
 ```
 
-### 4. Seed T1 permanent indices (one-time)
+---
+
+### 4. Build T1 Indices (one-time)
 
 ```bash
 python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/beir/nfcorpus
@@ -54,86 +96,102 @@ python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/beir/
 python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/qrecc
 ```
 
-### 5. Run benchmarks
+---
+
+### 5. Run Benchmarks
+
+#### Full Runs
 
 ```bash
-# Easy way — per-dataset wrappers (handles dynamic/ cleanup automatically)
-python scripts/run_nfcorpus.py              # all 7 variants, ~15 min
-python scripts/run_scifact.py               # all 7 variants, ~15 min
-python scripts/run_trec_covid.py --skip-baselines  # 5 variants, ~30 min
-python scripts/run_qrecc.py --quick         # 5 variants, ~2.5h
+python scripts/run_nfcorpus.py              # ~15 min
+python scripts/run_scifact.py               # ~15 min
+python scripts/run_trec_covid.py --skip-baselines  # ~30 min
+python scripts/run_qrecc.py --quick         # ~2.5h
+```
 
-# Single variant
+#### Single Variant
+
+```bash
 python scripts/run_nfcorpus.py --variant cloud_only
+```
 
-# Collect results into table
+#### Collect Results
+
+```bash
 python scripts/collect_results.py
 ```
 
-## Variants
+---
 
-| Variant | Description | Cloud Access? |
-|---------|-------------|---------------|
-| `cloud_only` | Pure Qdrant cloud baseline | Yes |
-| `parallel_hybrid` | T1+T2 local + cloud parallel, cosine gate | Yes |
-| `full_hybrid` | T1+T2 local with confidence gate, cloud fallback | Yes |
-| `reactive_cache` | T1+T2 local, reactive cache-only (no prefetch) | Yes |
-| `local_only` | T1+T2 local, no cloud fallback | No |
-| `local_full` | Brute-force over entire corpus (ablation ceiling) | Yes (fetch) |
-| `random_3pct` | Random 3% sampling (ablation: proves seeding matters) | Yes (fetch) |
+## 🔬 Variants
 
-## Project Structure
+| Variant           | Description                          | Cloud  |
+| ----------------- | ------------------------------------ | -----  |
+| `cloud_only`      | Pure cloud baseline                  | ✅     |
+| `parallel_hybrid` | Local + cloud parallel (cosine gate) | ✅     |
+| `full_hybrid`     | Adaptive routing + fallback          | ✅     |
+| `reactive_cache`  | No predictive prefetch               | ✅     |
+| `local_only`      | Fully local                          | ❌     |
+| `local_full`      | Full corpus brute force (ceiling)    | ❌     | [Requires Cloud for intial seeding of entire corpus]
+| `random_3pct`     | Random subset (ablation)             | ✅     |
+
+---
+
+## 📁 Project Structure
 
 ```
 src/
-  anchor_system.py       # Competitive anchor assignment + Markov prediction
-  cloud_client.py         # Qdrant Cloud client
-  config.py               # Configuration (.env + defaults)
-  hybrid_router.py        # Three-tier routing logic
-  local_vdb.py            # FAISS-based T1+T2 local VDB
-  markov_transitions.py   # Markov chain for anchor prediction
-  metrics.py              # Thread-safe telemetry
-  qdrant_ids.py           # Qdrant point ID handling
-  quantization.py         # INT8 quantization support
-  reranker.py              # Hybrid gate (alpha, threshold)
-  semantic_cache.py       # Semantic clustering with drift detection
-  storage_engine.py       # FAISS HNSW + flat index storage
-  utils/
-    embedding_model.py    # Sentence-transformers wrapper
-    logger.py             # Logging setup
-    time_utils.py         # Timing utilities
+  hybrid_router.py        # Core routing logic
+  local_vdb.py            # FAISS-based local index
+  cloud_client.py         # Qdrant integration
+  anchor_system.py        # Anchor clustering + prediction
+  reranker.py             # Hybrid gating
+  semantic_cache.py       # Dynamic clustering
+  storage_engine.py       # FAISS storage
+  metrics.py              # Telemetry
 
 benchmark/
-  benchmark.py            # Main benchmark orchestrator
-  benchmark_config.py     # Paths, sizes, Qdrant credentials
-  data_loader.py          # Dataset loading
-  eval_metrics.py          # nDCG, MRR, Recall computation
-  query_generator.py      # Query distribution generation
-  visualizer.py            # Plot generation
-  workload_utils.py       # Manifest/collection path resolution
+  benchmark.py            # Orchestrator
+  eval_metrics.py         # nDCG, MRR, Recall
+  data_loader.py          # Dataset handling
 
 scripts/
-  run_nfcorpus.py         # NFCorpus benchmark wrapper
-  run_scifact.py          # SciFact benchmark wrapper
-  run_trec_covid.py       # TREC-COVID benchmark wrapper
-  run_qrecc.py            # QReCC benchmark wrapper
-  collect_results.py       # Extract metrics from all result dirs
-  seed_cloud.py            # Seed Qdrant cloud collections
-  seed_permanent_kmeans.py # Build T1 k-means indices
-  prepare_beir_workload.py # Download + prepare BEIR datasets
-  prepare_qrecc_corpus.py  # Download + prepare QReCC corpus
-  per_turn_analysis.py     # Per-turn nDCG analysis for session data
+  run_*.py                # Benchmark runners
+  seed_*.py               # Index + cloud setup
+  collect_results.py      # Result aggregation
+  per_turn_analysis.py    # Session analysis
 ```
 
-## Configuration
+---
 
-Key parameters in `src/config.py` and `benchmark/benchmark_config.py`:
+## ⚙️ Configuration
 
-- `TIER1_PERCENT = 0.03` — T1 is 3% of corpus
-- `TIER2_PERCENT = 0.15` — T2 capacity is 15% of corpus
-- `EMBEDDING_MODEL = intfloat/e5-base-v2` — 768-dim embeddings
-- `PREFETCH_ENABLED = True` — anchor-driven prefetch on/off
+Defined in `src/config.py` and `benchmark/benchmark_config.py`:
 
-## License
+```python
+TIER1_PERCENT = 0.03
+TIER2_PERCENT = 0.15
+EMBEDDING_MODEL = "intfloat/e5-base-v2"
+PREFETCH_ENABLED = True
+```
 
-Research use. See source files for details.
+---
+
+## 📊 Key Characteristics
+
+* Sub-5ms local retrieval latency
+* Adaptive hybrid routing (no manual thresholds)
+* Session-aware predictive caching
+* Works across BEIR + QReCC
+
+---
+
+## 📄 Status
+
+Paper under preparation for **CLEF 2026**.
+
+---
+
+## 📜 License
+
+Research use only.

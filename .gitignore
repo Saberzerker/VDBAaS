@@ -1,5 +1,6 @@
 # Claude / tool artifacts
 .claude/
+.opencode/
 
 # ALL datasets (critical)
 data/
@@ -7,21 +8,8 @@ data/
 # ALL workloads (critical)
 benchmark/workloads/
 
-# Validation + experiment runs
-benchmark/validation_runs/
-
-# Results (you already partially ignore, but better to block fully)
+# Results (all benchmark outputs)
 benchmark/results/
-
-# Any cache anywhere
-**/cache/
-
-# Metadata junk (optional but useful)
-**/metadata.json
-**/dataset_info.json
-
-# Local config
-opencode.json
 
 # Services / DB storage
 benchmark/services/
@@ -29,16 +17,38 @@ benchmark/services/
 # Python cache
 __pycache__/
 *.pyc
+*.pyo
 
 # Logs
 *.log
 
-# Tests output
-tests/
+# Local config
+opencode.json
+.env
+.venv/
+*.egg-info/
 
 # Models
 models/
 
-.env
-.venv/
-*.egg-info/
+# Temp / scratch
+tmp*/
+.pytest_tmp/
+.pip_tmp/
+.plan_tmp/
+.test_tmp/
+.ruff_cache/
+logs/
+raw/
+*.sqlite
+*.sqlite3
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Symdex index
+symdex/
+
+# Papers / notes
+paper_*.txt

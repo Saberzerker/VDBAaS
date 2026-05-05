@@ -282,47 +282,208 @@ class HybridVDBBenchmark:
         # Per cross-encoder re-ranker: pre-load corpus texts into router
         # so _get_doc_texts() never needs cloud roundtrips for re-ranking.
         # Bug 6 fix: also load when workload_dir is None (non-manifest mode).
-        corpus_path = None
-        if self.workload_dir:
-            corpus_path = self.workload_dir / "corpus.jsonl"
+        #
+        # For pure-local baselines (local_full, random_3pct), we skip the router
+        # and instead build a FAISS index from the full corpus (or random subset).
+        if self.variant in ("local_full", "random_3pct"):
+            print("[VDB] Pure-local baseline variant — skipping router initialization")
+            self._build_pure_local_index()
+            print("[VDB] Baseline index ready")
         else:
-            # Fallback: infer workload dir from collection name
-            # e.g. "hybrid_vdb_beir_nfcorpus" -> "beir/nfcorpus"
-            _coll = self.collection_name or ""
-            for _dataset in ["nfcorpus", "scifact", "trec-covid"]:
-                if _dataset in _coll:
-                    corpus_path = (
-                        benchmark_config.BENCHMARK_DIR
-                        / "workloads"
-                        / "beir"
-                        / _dataset
-                        / "corpus.jsonl"
-                    )
-                    break
+            corpus_path = None
+            if self.workload_dir:
+                corpus_path = self.workload_dir / "corpus.jsonl"
+            else:
+                # Fallback: infer workload dir from collection name
+                # e.g. "hybrid_vdb_beir_nfcorpus" -> "beir/nfcorpus"
+                _coll = self.collection_name or ""
+                for _dataset in ["nfcorpus", "scifact", "trec-covid"]:
+                    if _dataset in _coll:
+                        corpus_path = (
+                            benchmark_config.BENCHMARK_DIR
+                            / "workloads"
+                            / "beir"
+                            / _dataset
+                            / "corpus.jsonl"
+                        )
+                        break
 
-        if corpus_path and corpus_path.exists():
-            import json as _json
+            if corpus_path and corpus_path.exists():
+                import json as _json
 
-            doc_texts = {}
-            with corpus_path.open("r", encoding="utf-8") as _f:
-                for _line in _f:
-                    _line = _line.strip()
-                    if not _line:
-                        continue
-                    _rec = _json.loads(_line)
-                    _doc_id = str(_rec.get("doc_id") or _rec.get("_id", ""))
-                    _text = _rec.get("text", "")
-                    if _doc_id and _text:
-                        doc_texts[_doc_id] = _text
-            self.router.set_doc_texts(doc_texts)
-            print(f"[VDB] Pre-loaded {len(doc_texts)} corpus texts for re-ranker")
-        else:
-            print(f"[VDB] WARNING: No corpus texts loaded for re-ranker. "
-                  f"Local serving will be disabled (corpus_path={corpus_path}).")
+                doc_texts = {}
+                with corpus_path.open("r", encoding="utf-8") as _f:
+                    for _line in _f:
+                        _line = _line.strip()
+                        if not _line:
+                            continue
+                        _rec = _json.loads(_line)
+                        _doc_id = str(_rec.get("doc_id") or _rec.get("_id", ""))
+                        _text = _rec.get("text", "")
+                        if _doc_id and _text:
+                            doc_texts[_doc_id] = _text
+                self.router.set_doc_texts(doc_texts)
+                print(f"[VDB] Pre-loaded {len(doc_texts)} corpus texts for re-ranker")
+            else:
+                print(f"[VDB] WARNING: No corpus texts loaded for re-ranker. "
+                      f"Local serving will be disabled (corpus_path={corpus_path}).")
 
         print("[VDB] System initialized")
         print(f"[VDB] Permanent dir:   {self.permanent_dir}")
         print(f"[VDB] Dynamic dir:     {self.dynamic_dir}")
+
+    # ── Pure-local baseline variants: local_full, random_3pct ──────────
+    #
+    # These bypass the three-tier router entirely. They build a FAISS index
+    # from the full corpus (or a random 3% subset) and search it directly.
+    # Purpose: prove that k-means seeding > random seeding, and establish
+    # the 100%-local quality ceiling.
+    #
+    # Based on: ablation methodology per BEIR evaluation framework
+    # [Thakur et al., 2021]; random baseline follows ANN-Benchmarks
+    # control methodology [Aumüller et al., 2020].
+
+    def _build_pure_local_index(self) -> None:
+        """Build a pure-local FAISS index for local_full / random_3pct variants.
+
+        Fetches ALL vectors from the cloud collection, optionally subsamples
+        them, then builds a flat L2 index.
+
+        After this method:
+          self._baseline_index  — faiss.IndexFlatL2
+          self._baseline_ids    — list[str] aligned to index rows
+          self._baseline_dim    — int, vector dimensionality
+
+        Compute: O(N*d) for index construction; N = corpus size.
+        Memory: O(N*d) float32 (e.g. NFCorpus 3633×768 ≈ 11 MB).
+        """
+        import faiss
+        from qdrant_client import QdrantClient
+        from src.qdrant_ids import external_doc_id
+
+        # Variant-specific sampling
+        sample_fraction = 0.03 if self.variant == "random_3pct" else 1.0
+        rng_seed = 42  # Deterministic for reproducibility
+        print(f"\n[BASELINE] Building pure-local index for variant '{self.variant}'")
+        print(f"[BASELINE] Sample fraction: {sample_fraction*100:.0f}%")
+
+        # Connect to cloud (same pattern as seed_permanent_kmeans.py).
+        # .env already loaded by Config() in initialize_vdb_system().
+        import os as _os
+        from qdrant_client import QdrantClient
+
+        client = QdrantClient(
+            url=_os.getenv("QDRANT_URL", ""),
+            api_key=_os.getenv("QDRANT_API_KEY", ""),
+        )
+        _coll = self.collection_name
+        info = client.get_collection(_coll)
+        points_count = getattr(info, "vectors_count", None) or getattr(info, "points_count", 0)
+        print(f"[BASELINE] Cloud collection '{_coll}': {points_count:,} vectors")
+
+        # Fetch all vectors via scroll (same pattern as seed_permanent_kmeans.py)
+        all_vectors: list[np.ndarray] = []
+        all_ids: list[str] = []
+        offset = None
+        batch_size = 256
+
+        with tqdm(total=points_count, desc="Fetching vectors") as pbar:
+            while len(all_vectors) < points_count:
+                results, offset = client.scroll(
+                    collection_name=_coll,
+                    limit=batch_size,
+                    offset=offset,
+                    with_vectors=True,
+                    with_payload=True,
+                )
+                if not results:
+                    break
+                for point in results:
+                    all_vectors.append(np.array(point.vector, dtype="float32"))
+                    payload = point.payload or {}
+                    doc_id = external_doc_id(point.id, payload)
+                    all_ids.append(doc_id)
+                    pbar.update(1)
+                if offset is None:
+                    break
+
+        n_fetched = len(all_vectors)
+        print(f"[BASELINE] Fetched {n_fetched:,} vectors")
+
+        # Subsample for random_3pct
+        if sample_fraction < 1.0:
+            target_n = max(10, int(n_fetched * sample_fraction))
+            rng = np.random.default_rng(rng_seed)
+            indices = rng.choice(n_fetched, size=target_n, replace=False)
+            indices.sort()  # Keep deterministic order
+            all_vectors = [all_vectors[i] for i in indices]
+            all_ids = [all_ids[i] for i in indices]
+            print(f"[BASELINE] Randomly sampled {len(all_vectors):,} vectors ({sample_fraction*100:.0f}%)")
+
+        # Build FAISS flat L2 index
+        vectors_array = np.vstack(all_vectors).astype("float32")
+        dim = vectors_array.shape[1]
+        self._baseline_index = faiss.IndexFlatL2(dim)
+        self._baseline_index.add(vectors_array)
+        self._baseline_ids = all_ids
+        self._baseline_dim = dim
+        self._baseline_n = len(all_ids)
+
+        print(f"[BASELINE] FAISS IndexFlatL2 built: {self._baseline_n:,} vectors, dim={dim}")
+
+    def _search_pure_local(self, query_vector: np.ndarray, k: int) -> dict:
+        """Search the pure-local baseline index (local_full / random_3pct).
+
+        Returns a result dict compatible with the benchmark result format.
+
+        Compute: O(N*d) per query (brute-force L2), ~0.1ms for 5K vectors.
+        """
+        start = time.time()
+        qvec = query_vector.reshape(1, -1).astype("float32")
+        distances, indices = self._baseline_index.search(qvec, k)
+        elapsed_ms = (time.time() - start) * 1000
+
+        ids = [self._baseline_ids[i] for i in indices[0] if i >= 0]
+        scores = [float(d) for d, i in zip(distances[0], indices[0]) if i >= 0]
+
+        # Convert L2 distance to cosine similarity for confidence reporting
+        # Per FAISS L2 inversion: cos_sim = 1 - d²/2 for unit-normalized vectors
+        from src.hybrid_router import HybridRouter
+        confidences = [HybridRouter._distance_to_similarity(s) for s in scores]
+
+        return {
+            "ids": ids,
+            "scores": scores,
+            "source": f"baseline_{self.variant}",
+            "latency_ms": elapsed_ms,
+            "confidence": confidences[0] if confidences else 0.0,
+            "variant": self.variant,
+            "parallel_search_latency_ms": elapsed_ms,
+            "tier3_latency_ms": 0,
+            "best_local_tier": f"baseline_{self.variant}",
+            "best_local_distance": scores[0] if scores else None,
+            "best_local_similarity": confidences[0] if confidences else 0.0,
+            "tier1_results": self._baseline_n,
+            "tier2_results": 0,
+            "dynamic_size_before": 0,
+            "dynamic_size_after": 0,
+            "dynamic_capacity": 0,
+            "cache_admitted_count": 0,
+            "cache_evicted_count": 0,
+            "cache_duplicate_skip_count": 0,
+            "cache_id_skip_count": 0,
+            "cache_tier1_skip_count": 0,
+            "cache_neighborhood_skip_count": 0,
+            "cache_insert_failed_count": 0,
+            "local_confident_hit": True,
+            "prediction_hit": False,
+            "served_locally": True,
+            "reranker_best_relevance": None,
+            "reranker_best_redundancy": None,
+            "reranker_gate_decision": None,
+            "reranker_gate_alpha": None,
+            "reranker_gate_threshold": None,
+        }
 
     def configure_anchor_system(self, query_embeddings: np.ndarray, session_ids: Optional[List[str]] = None):
         """Configure anchor system from corpus shape after T1 seeding.
@@ -522,10 +683,13 @@ class HybridVDBBenchmark:
             qtype = query_types[i] if query_types else "unknown"
             metadata = query_metadata[i] if query_metadata else {}
 
-            # Execute query
-            result = self.router.search(
-                query_vector=qvec, query_id=qid, query_text=qtext, k=self.top_k
-            )
+            # Execute query — route to pure-local baseline or three-tier router
+            if self.variant in ("local_full", "random_3pct"):
+                result = self._search_pure_local(qvec, self.top_k)
+            else:
+                result = self.router.search(
+                    query_vector=qvec, query_id=qid, query_text=qtext, k=self.top_k
+                )
 
             # Record result
             row = {
@@ -614,8 +778,8 @@ class HybridVDBBenchmark:
                     row.update(ranking)
             self.results["per_query"].append(row)
 
-            # Take snapshots
-            if (i + 1) % snapshot_interval == 0:
+            # Take snapshots (skip for pure-local baselines — no router state)
+            if (i + 1) % snapshot_interval == 0 and self.variant not in ("local_full", "random_3pct"):
                 # Anchor snapshot
                 anchor_stats = self.anchor_system.get_anchor_stats()
                 self.results["anchor_snapshots"].append(
@@ -652,9 +816,38 @@ class HybridVDBBenchmark:
         print("RESULTS ANALYSIS")
         print("=" * 70)
 
-        metrics = self.metrics.get_summary()
+        # For pure-local baselines, metrics/router are not initialized
+        if self.variant in ("local_full", "random_3pct"):
+            metrics = {}
+        else:
+            metrics = self.metrics.get_summary()
         metrics.update(summarize_query_metrics(self.results["per_query"]))
         metrics.update(summarize_session_metrics(self.results["per_query"]))
+
+        # Compute basic latency stats from per_query rows (works for all variants)
+        latencies = [
+            float(row["latency_ms"])
+            for row in self.results["per_query"]
+            if row.get("latency_ms") is not None
+        ]
+        if latencies:
+            sorted_lat = sorted(latencies)
+            metrics.setdefault("total_queries", len(latencies))
+            metrics.setdefault("avg_latency", sum(latencies) / len(latencies))
+            metrics.setdefault("p50_latency", sorted_lat[len(sorted_lat) // 2])
+            metrics.setdefault("p95_latency", sorted_lat[int(len(sorted_lat) * 0.95)])
+            metrics.setdefault("min_latency", sorted_lat[0])
+            metrics.setdefault("max_latency", sorted_lat[-1])
+            # Tier hit rates from per_query source field
+            t1_count = sum(1 for r in self.results["per_query"] if r.get("source") == "tier1_permanent")
+            t2_count = sum(1 for r in self.results["per_query"] if r.get("source") == "tier2_dynamic")
+            t3_count = sum(1 for r in self.results["per_query"] if r.get("source") == "tier3_cloud")
+            baseline_count = sum(1 for r in self.results["per_query"] if "baseline_" in str(r.get("source", "")))
+            n = len(latencies)
+            metrics.setdefault("tier1_hit_rate", t1_count / n * 100)
+            metrics.setdefault("tier2_hit_rate", t2_count / n * 100)
+            metrics.setdefault("tier3_hit_rate", t3_count / n * 100)
+            metrics.setdefault("local_hit_rate", (t1_count + t2_count + baseline_count) / n * 100)
         metrics.update(
             {
                 "dynamic_admissions_total": int(
@@ -965,14 +1158,18 @@ class HybridVDBBenchmark:
             ) = self.get_queries()
 
             # Validate labeled workload against active collection before spending minutes benchmarking.
-            self.validate_labeled_workload_alignment(expected_ids)
+            # Skip for pure-local baselines — they don't use the router or cloud at query time.
+            if self.variant not in ("local_full", "random_3pct"):
+                self.validate_labeled_workload_alignment(expected_ids)
 
             # Per Bug #1/#2 fix: configure anchor system from corpus shape
             # Per mega-anchor fix: pass session_ids for session-aware epsilon
-            session_ids = None
-            if query_metadata:
-                session_ids = [m.get("session_id") if m else None for m in query_metadata]
-            self.configure_anchor_system(query_embeddings, session_ids=session_ids)
+            # Skip for pure-local baselines — no anchor system.
+            if self.variant not in ("local_full", "random_3pct"):
+                session_ids = None
+                if query_metadata:
+                    session_ids = [m.get("session_id") if m else None for m in query_metadata]
+                self.configure_anchor_system(query_embeddings, session_ids=session_ids)
 
             # Run benchmark
             self.run_benchmark(
@@ -985,8 +1182,10 @@ class HybridVDBBenchmark:
             )
 
             # Make the final cache state inspectable and reproducible.
-            self.router.wait_for_background_prefetch()
-            self.local_vdb.save_state()
+            # Skip for pure-local baselines — no router or dynamic cache.
+            if self.variant not in ("local_full", "random_3pct"):
+                self.router.wait_for_background_prefetch()
+                self.local_vdb.save_state()
 
             # Analyze
             self.analyze_results()
@@ -1066,6 +1265,8 @@ Examples:
             "no_prefetch",
             "local_only",
             "cloud_only",
+            "local_full",
+            "random_3pct",
         ],
         default="full_hybrid",
         help="Benchmark variant to run",

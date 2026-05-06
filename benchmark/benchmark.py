@@ -290,6 +290,18 @@ class HybridVDBBenchmark:
             self._build_pure_local_index()
             print("[VDB] Baseline index ready")
         else:
+            # Validate T1 loaded correctly for session/routing variants.
+            # Catches the double-nested unzip bug where data ends up at
+            # data/workloads/qrecc/qrecc/permanent/ instead of
+            # data/workloads/qrecc/permanent/ — T1 would be silently empty.
+            t1_count = self.local_vdb.get_permanent_count()
+            if t1_count == 0:
+                print(f"[FATAL] T1 index is EMPTY at {self.permanent_dir}")
+                print(f"        Expected k-means centroids from seed_permanent_kmeans.py.")
+                print(f"        Run: python scripts/seed_permanent_kmeans.py"
+                      f" --workload-dir {self.workload_dir}")
+                raise SystemExit(1)
+            print(f"[VDB] T1 loaded: {t1_count} vectors from {self.permanent_dir}")
             corpus_path = None
             if self.workload_dir:
                 corpus_path = self.workload_dir / "corpus.jsonl"

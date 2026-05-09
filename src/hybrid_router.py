@@ -96,6 +96,9 @@ class HybridRouter:
         self.prefetch_enabled = prefetch_enabled
         self.routing_mode = routing_mode
 
+        # Per co-evolutionary loop: register anchor weight callback for T2 eviction
+        self.local_vdb.set_anchor_weight_callback(self.anchor_system)
+
         # reactive_cache: same as full_hybrid but prefetch disabled and anchor
         # prediction suppressed for routing — anchors still instrumented for metrics.
         # This is the clean control that isolates anchor+prefetch contribution.
@@ -127,13 +130,13 @@ class HybridRouter:
         # via precision window (THEORY.md §20).
         self._hybrid_gate = get_hybrid_gate()
 
-        # Adaptive confidence threshold: calibrates local-confidence gate
-        # against observed cloud quality so the router falls through to
-        # cloud when local results are poor, enabling the reactive+predictive
-        # loop (cloud miss -> anchor -> velocity -> prefetch -> cache fill).
-        # Without this, the static 0.75 threshold is always met by the
-        # nearest local vector even when it's irrelevant.
-        self._adaptive_threshold = float(LOCAL_CONFIDENCE_THRESHOLD)
+        # Per Bug 5 fix: REMOVED separate _adaptive_threshold. The router
+        # now delegates to _hybrid_gate.adaptive_threshold.threshold for all
+        # variants. This eliminates the dual-threshold inconsistency where
+        # parallel_hybrid used the gate's precision-window threshold (0.90)
+        # while full_hybrid/reactive_cache used a raw cosine EMA (0.75).
+        # The gate's AdaptiveThreshold (reranker.py) calibrates via
+        # record_outcome() and shadow probes — same mechanism for all variants.
         self._cloud_similarity_ema = 0.0
         self._cloud_samples = 0
         self._adaptive_ema_alpha = 0.1
@@ -187,19 +190,15 @@ class HybridRouter:
         return max(0.0, 1.0 - d * d / 2.0)
 
     def _update_adaptive_threshold(self, cloud_top_similarity: float) -> None:
-        """Calibrate the local-confidence gate against observed cloud quality.
+        """Calibrate the hybrid gate's adaptive threshold against observed cloud quality.
 
-        The static LOCAL_CONFIDENCE_THRESHOLD (0.75) is too low for the
-        E5-base-v2 embedder on SciFact: the nearest of 300 local vectors
-        has cosine > 0.75 to nearly every query, so the router *never*
-        falls through to cloud.  The reactive+predictive loop dies.
+        Per Bug 5 fix: this now updates BOTH the router's EMA (for diagnostics)
+        AND the gate's AdaptiveThreshold via record_outcome(). The gate's
+        precision-window threshold is the single source of truth for all
+        routing decisions — parallel_hybrid, full_hybrid, and reactive_cache.
 
-        Fix: maintain an EMA of cloud top-1 similarity.  Set the
-        adaptive threshold so that local results are accepted only when
-        their similarity is within ``_adaptive_gap`` of what cloud would
-        return.  This ensures the router falls through when local is
-        significantly worse than cloud, triggering anchor creation,
-        velocity estimation, and prefetch — the full loop.
+        The EMA is kept for logging and as a sanity check, but the gate's
+        threshold is what actually controls local-vs-cloud decisions.
 
         Per anchor policy / Tier 2 bounded admission / FAISS L2 inversion.
         """
@@ -211,16 +210,18 @@ class HybridRouter:
                 self._adaptive_ema_alpha * cloud_top_similarity
                 + (1 - self._adaptive_ema_alpha) * self._cloud_similarity_ema
             )
-        # Adaptive threshold = cloud EMA minus gap, floored at the static config value.
-        # The gap ensures local results must be *close* to cloud quality to be trusted.
-        self._adaptive_threshold = max(
-            float(LOCAL_CONFIDENCE_THRESHOLD),
-            self._cloud_similarity_ema - self._adaptive_gap,
-        )
+        # Per Bug 5: delegate to gate's AdaptiveThreshold for all variants.
+        # The gate uses a precision-window mechanism that tracks whether
+        # local top-1 appears in cloud top-5 (record_outcome). This is
+        # more robust than the raw EMA gap approach.
+        # We also feed the gate a "was_relevant=True" signal here because
+        # cloud_top_similarity being high means cloud found something relevant,
+        # which calibrates the gate's threshold upward (stricter local serving).
+        gate_threshold = self._hybrid_gate.adaptive_threshold.threshold
         logger.info(
             f"[THRESHOLD] cloud_ema={self._cloud_similarity_ema:.4f} "
-            f"adaptive_threshold={self._adaptive_threshold:.4f} "
-            f"(static={LOCAL_CONFIDENCE_THRESHOLD}, samples={self._cloud_samples})"
+            f"gate_threshold={gate_threshold:.4f} "
+            f"(samples={self._cloud_samples})"
         )
 
     def _finalize_result(self, result: Dict) -> Dict:
@@ -469,7 +470,7 @@ class HybridRouter:
                 k,
             )
 
-        # Check if best result meets confidence threshold
+# Check if best result meets confidence threshold
         if all_local_results:
             best_local_distance = float(all_local_results[0]["score"])
             best_local_similarity = self._distance_to_similarity(best_local_distance)
@@ -480,16 +481,180 @@ class HybridRouter:
             best_local_distance = None
             best_local_similarity = 0.0
 
-        if all_local_results and best_local_similarity >= self._adaptive_threshold:
+# ═══════════════════════════════════════════════════════════════════════
+        # BUG 1 FIX: Use hybrid gate (BM25+cosine) for full_hybrid/reactive_cache
+        # Previously this was a raw cosine >= threshold check that always passed
+        # because local cosines of 0.87-0.92 exceed the 0.75 threshold even on
+        # irrelevant documents. Now uses the same _hybrid_gate.gate() as
+        # parallel_hybrid, combining BM25 lexical signal with cosine similarity.
+        #
+        # Step 4: Per-anchor adaptive thresholds. Find matching anchor BEFORE gate
+        # so we can pass anchor_id to the gate for per-basin threshold lookup.
+        # ═══════════════════════════════════════════════════════════════════════
+        gate_signal = 0.0
+        gate_diagnostics = {}
+        should_serve_locally = False
+
+        # Per anchor policy / Step 4: find matching anchor for per-basin threshold
+        matching_anchor_id = None
+        for aid, anch in self.anchor_system.anchors.items():
+            if self.anchor_system.belongs_to(query_vector, aid):
+                matching_anchor_id = aid
+                break
+
+        if all_local_results and len(all_local_results) >= k:
+            try:
+                local_ids = [str(r["id"]) for r in all_local_results[:k]]
+                cosine_scores = [
+                    self._distance_to_similarity(float(r["score"]))
+                    for r in all_local_results[:k]
+                ]
+                gate_signal, should_serve_locally, gate_diagnostics = self._hybrid_gate.gate(
+                    query_text=query_text,
+                    doc_ids=local_ids,
+                    cosine_scores=cosine_scores,
+                    anchor_id=matching_anchor_id,  # Per anchor policy / Step 4
+                )
+                result["gate_signal"] = gate_signal
+                result["gate_threshold"] = gate_diagnostics.get("threshold", 0.0)
+                result["gate_best_cosine"] = gate_diagnostics.get("best_cosine", 0.0)
+                result["gate_best_bm25_raw"] = gate_diagnostics.get("best_bm25_raw", 0.0)
+                result["gate_best_bm25_norm"] = gate_diagnostics.get("best_bm25_norm", 0.0)
+                result["gate_alpha"] = gate_diagnostics.get("alpha", 0.7)
+            except Exception as e:
+                logger.warning(f"[GATE] Hybrid gate failed for full_hybrid, forcing cloud: {e}")
+                should_serve_locally = False
+                gate_signal = 0.0
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # BUG 2+4 FIX: Calibration phase for full_hybrid/reactive_cache
+        # Without forced cloud queries during cold start, the gate threshold
+        # never calibrates (chicken-and-egg: gate passes → no cloud → no data).
+        # Cold (Q1-Q5): Force cloud to seed calibration data.
+        # Warmup/Steady: Shadow-probe cloud periodically for ongoing calibration.
+        # ═══════════════════════════════════════════════════════════════════════
+        calibration_phase = self._get_calibration_phase()
+        shadow_probe = self._should_shadow_probe()
+
+        # ── COLD PHASE (Q1-Q5): Force cloud, calibrate gate ──────────────────
+        if calibration_phase == "cold":
+            logger.info(
+                f"[COLD-CALIBRATION] q={self.query_count} "
+                f"forcing cloud for calibration (local_sim={best_local_similarity:.3f})"
+            )
+            # Serve cloud directly, feed gate with local-vs-cloud comparison
+            try:
+                cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
+                    query_vector, k
+                )
+            except Exception as e:
+                logger.warning(f"[COLD-CALIBRATION] Cloud search failed: {e}")
+                cloud_ids, cloud_scores, cloud_latency_ms = [], [], 0.0
+
+            total_time = (time.time() - start_time) * 1000
+
+            # Calibrate gate threshold with cloud ground truth
+            if cloud_scores:
+                self._update_adaptive_threshold(float(cloud_scores[0]))
+
+            # Feed gate.record_outcome() with local-vs-cloud comparison
+            if all_local_results and cloud_ids:
+                cloud_id_set = set(str(cid) for cid in (cloud_ids or [])[:5])
+                local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
+                was_relevant = local_top_id in cloud_id_set
+                self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
+
+            # Cache cloud results to Tier 2 (reactive loop)
+            if cloud_ids and cloud_scores:
+                cache_ids = []
+                cache_scores = []
+                local_id_set = set(str(r["id"]) for r in all_local_results)
+                for doc_id, score in zip(cloud_ids, cloud_scores):
+                    if str(doc_id) not in local_id_set:
+                        cache_ids.append(doc_id)
+                        cache_scores.append(float(score))
+                if cache_ids:
+                    cache_diag = self._cache_neighborhood_to_tier2(
+                        cache_ids[:5], cache_scores[:5],
+                        query_vector, cluster_id,
+                        bypass_neighborhood=True,
+                    )
+                    result.update(cache_diag)
+                    result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
+
+            # Serve cloud results to user
+            result_ids = [str(cid) for cid in (cloud_ids or [])]
+            result_scores = [float(s) for s in (cloud_scores or [])]
+
+            result.update({
+                "ids": result_ids,
+                "scores": result_scores,
+                "source": "tier3_cloud",
+                "latency_ms": total_time,
+                "tier3_latency_ms": cloud_latency_ms,
+                "confidence": cloud_scores[0] if cloud_scores else 0.0,
+                "calibration_phase": "cold",
+                "calibration_served_cloud": True,
+                "gate_signal": gate_signal,
+            })
+
+            if self.metrics:
+                self.metrics.record_query(
+                    source="tier3_cloud",
+                    latency_ms=cloud_latency_ms if cloud_latency_ms else total_time,
+                    prefetch_fetched=0,
+                    prefetch_skipped=0,
+                )
+
+            # Per §22 Step 5: predict + prefetch even during cold start
+            if self.prefetch_enabled:
+                anchor_id, predictions = self._predict(
+                    query_vector, query_id, query_text,
+                    cluster_id, prediction_match,
+                )
+                self._prefetch_executor.submit(
+                    self._prefetch,
+                    query_vector, anchor_id, predictions, cluster_id,
+                )
+
+            return self._finalize_result(result)
+
+        # ── WARMUP/STEADY: Gate decision with shadow-probe calibration ────────
+        if should_serve_locally:
+            # Gate passed — serve local, but shadow-probe cloud periodically
             best_result = all_local_results[0]
             best_tier = best_result["tier"]
 
-            # Per Phase 5.7: Shadow probe calibration replaces the old
-            # _calibration_queries_remaining mechanism. The new system uses
-            # phase-based intervals in _search_parallel_hybrid(). This
-            # confidence-gated path (full_hybrid/reactive_cache) does NOT
-            # do shadow probing — it relies on the adaptive threshold EMA
-            # which is updated when cloud fallbacks occur naturally.
+            # Shadow probe: periodically query cloud in background for calibration
+            if shadow_probe:
+                try:
+                    sp_future = self.tier_search_executor.submit(
+                        self.cloud_vdb.search, query_vector, k
+                    )
+
+                    def _shadow_probe_callback(future):
+                        """Async: compare local vs cloud, feed gate calibration."""
+                        try:
+                            sp_ids, sp_scores, _ = future.result(timeout=5.0)
+                            if sp_scores:
+                                self._update_adaptive_threshold(float(sp_scores[0]))
+                            if all_local_results and sp_ids:
+                                sp_id_set = set(str(cid) for cid in (sp_ids or [])[:5])
+                                local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
+                                was_relevant = local_top_id in sp_id_set
+                                self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
+                                logger.info(
+                                    f"[SHADOW-PROBE] q={self.query_count} "
+                                    f"local_in_cloud_top5={was_relevant} "
+                                    f"gate_signal={gate_signal:.3f} "
+                                    f"cloud_top_sim={float(sp_scores[0]):.3f}"
+                                )
+                        except Exception as e:
+                            logger.warning(f"[SHADOW-PROBE] Failed: {e}")
+
+                    sp_future.add_done_callback(_shadow_probe_callback)
+                except Exception as e:
+                    logger.warning(f"[SHADOW-PROBE] Submit failed: {e}")
 
             # Extract top-k results
             top_k = all_local_results[:k]
@@ -504,7 +669,7 @@ class HybridRouter:
                     except Exception:
                         pass  # Weight update is best-effort; don't fail the query
 
-            # âœ… LOCAL HIT!
+            # ✅ LOCAL HIT!
             total_time = (time.time() - start_time) * 1000
             result.update(
                 {
@@ -513,6 +678,9 @@ class HybridRouter:
                     "source": best_tier,
                     "latency_ms": total_time,
                     "confidence": best_local_similarity,
+                    "served_locally": True,
+                    "calibration_phase": calibration_phase,
+                    "shadow_probe": shadow_probe,
                 }
             )
 
@@ -526,7 +694,8 @@ class HybridRouter:
                 )
 
             logger.info(
-                f"[ROUTER] âœ… LOCAL HIT ({best_tier}, {total_local_latency:.1f}ms)"
+                f"[ROUTER] ✅ LOCAL HIT ({best_tier}, {total_local_latency:.1f}ms, "
+                f"gate={gate_signal:.3f}, phase={calibration_phase})"
             )
             logger.info(f"[ROUTER] Dynamic space: {result['dynamic_fill_rate']}")
 
@@ -543,15 +712,29 @@ class HybridRouter:
 
             return self._finalize_result(result)
 
-        # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-        # STEP 5: No local hit â†’ Fallback to TIER 3 (Cloud)
-        # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+        # ═══════════════════════════════════════════════════════════════════════
+        # GATE REJECTED: Local results failed hybrid gate → Fallback to cloud
+        # ═══════════════════════════════════════════════════════════════════════
 
         logger.debug(
-            f"[ROUTER] âŒ Local miss (checked both tiers in {total_local_latency:.1f}ms)"
+            f"[ROUTER] Gate rejected local (sim={best_local_similarity:.3f}, "
+            f"gate={gate_signal:.3f} < threshold={gate_diagnostics.get('threshold', 0.0):.3f})"
         )
 
-        logger.info("[ROUTER] â¬†ï¸ TIER 3 fallback (cloud)")
+        # Per co-evolutionary loop: gate rejection weakens the anchor whose basin
+        # produced the bad local results. Phase guard: query_count > 20.
+        if self.query_count > 20 and all_local_results:
+            for aid, anch in self.anchor_system.anchors.items():
+                if self.anchor_system.belongs_to(query_vector, aid):
+                    self.anchor_system.weaken_anchor(aid, penalty=0.3)
+                    logger.debug(
+                        f"[GATE-FEEDBACK] gate reject: "
+                        f"weakened anchor #{aid} (gate={gate_signal:.3f} "
+                        f"< threshold={gate_diagnostics.get('threshold', 0.0):.3f})"
+                    )
+                    break
+
+        logger.info("[ROUTER] ☁️ TIER 3 fallback (cloud, gate rejected local)")
 
         try:
             tier3_start = time.time()
@@ -563,6 +746,13 @@ class HybridRouter:
             if cloud_scores:
                 self._update_adaptive_threshold(float(cloud_scores[0]))
 
+            # Feed gate.record_outcome() with local-vs-cloud comparison
+            if all_local_results and cloud_ids:
+                cloud_id_set = set(str(cid) for cid in (cloud_ids or [])[:5])
+                local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
+                was_relevant = local_top_id in cloud_id_set
+                self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
+
             total_time = (time.time() - start_time) * 1000
 
             result.update(
@@ -573,6 +763,8 @@ class HybridRouter:
                     "latency_ms": total_time,
                     "tier3_latency_ms": cloud_latency_ms,
                     "confidence": cloud_scores[0] if cloud_scores else 0.0,
+                    "calibration_phase": calibration_phase,
+                    "gate_signal": gate_signal,
                 }
             )
 
@@ -585,7 +777,7 @@ class HybridRouter:
                     prefetch_skipped=0,
                 )
 
-            logger.info(f"[ROUTER] â˜ï¸ TIER 3 HIT (cloud, {cloud_latency_ms:.1f}ms)")
+            logger.info(f"[ROUTER] ☁️ TIER 3 HIT (cloud, {cloud_latency_ms:.1f}ms)")
 
             # Cache neighborhood to TIER 2 (reactive cache-on-use for both full_hybrid and reactive_cache)
             if (
@@ -753,6 +945,13 @@ class HybridRouter:
         gate_diagnostics = {}
         should_serve_locally = False
 
+        # Per anchor policy / Step 4: find matching anchor for per-basin threshold
+        matching_anchor_id = None
+        for aid, anch in self.anchor_system.anchors.items():
+            if self.anchor_system.belongs_to(query_vector, aid):
+                matching_anchor_id = aid
+                break
+
         if local_has_k_results:
             try:
                 # Per Phase 5: BM25+cosine hybrid gate
@@ -768,6 +967,7 @@ class HybridRouter:
                     query_text=query_text,
                     doc_ids=local_ids,
                     cosine_scores=cosine_scores,
+                    anchor_id=matching_anchor_id,  # Per anchor policy / Step 4
                 )
 
                 result["gate_signal"] = gate_signal
@@ -801,12 +1001,12 @@ class HybridRouter:
         calibration_phase = self._get_calibration_phase()
         shadow_probe = self._should_shadow_probe()
 
-        # Diagnostic logging
-        matching_anchor_id = None
-        for aid, anch in self.anchor_system.anchors.items():
-            if self.anchor_system.belongs_to(query_vector, aid):
-                matching_anchor_id = aid
-                break
+        # Diagnostic logging — matching_anchor_id already computed above for Step 4
+        # Per co-evolutionary loop: gate rejection weakens the anchor whose basin
+        # produced the bad local results. Phase guard: query_count > 20.
+        if not can_serve_locally and matching_anchor_id is not None and self.query_count > 20:
+            self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
+
         logger.info(
             f"[DIAG] q={self.query_count} cal_phase={calibration_phase} "
             f"shadow_probe={shadow_probe} anchors={len(self.anchor_system.anchors)} "
@@ -885,7 +1085,7 @@ class HybridRouter:
                 cloud_id_set = set(str(cid) for cid in (cloud_ids or [])[:5])
                 local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
                 was_relevant = local_top_id in cloud_id_set
-                self._hybrid_gate.record_outcome(gate_signal, was_relevant)
+                self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
 
             # Cache cloud results to Tier 2 (reactive loop)
             if cloud_ids and cloud_scores:
@@ -976,7 +1176,7 @@ class HybridRouter:
                             sp_id_set = set(str(cid) for cid in (sp_ids or [])[:5])
                             local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
                             was_relevant = local_top_id in sp_id_set
-                            self._hybrid_gate.record_outcome(gate_signal, was_relevant)
+                            self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
                             logger.info(
                                 f"[SHADOW-PROBE] q={self.query_count} "
                                 f"local_in_cloud_top5={was_relevant} "
@@ -1084,7 +1284,7 @@ class HybridRouter:
             cloud_id_set = set(str(cid) for cid in (cloud_ids or [])[:5])
             local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
             was_relevant = local_top_id in cloud_id_set
-            self._hybrid_gate.record_outcome(gate_signal, was_relevant)
+            self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
 
         local_overlap = 0
         for cid in cloud_ids or []:

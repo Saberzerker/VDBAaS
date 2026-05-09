@@ -130,6 +130,7 @@ class HybridVDBBenchmark:
                 "git_sha": self.git_sha,
                 "embedding_model": benchmark_config.EMBEDDING_MODEL,
                 "timestamp": time.time(),
+                "per_anchor_threshold": benchmark_config.PER_ANCHOR_THRESHOLD,
             },
             "per_query": [],
             "anchor_snapshots": [],
@@ -1024,6 +1025,37 @@ class HybridVDBBenchmark:
                     f"Mean session nDCG@{self.top_k}:   {metrics.get('mean_session_ndcg_at_k', 0.0):.3f}"
                 )
 
+            # Per-turn breakdown — validates anchor-and-momentum quality improvement
+            per_turn_keys = sorted(
+                int(k.split('_')[0].replace('turn', ''))
+                for k in metrics
+                if k.startswith('turn') and k.endswith('_n')
+            )
+            if per_turn_keys:
+                print(f"\nPER-TURN BREAKDOWN (anchor claim: quality improves over turns):")
+                header = f"{'Turn':>4} {'N':>5} {'Local%':>7} {'Pred%':>7}"
+                has_ndcg = any(metrics.get(f'turn{t}_ndcg') is not None for t in per_turn_keys)
+                has_mrr = any(metrics.get(f'turn{t}_mrr') is not None for t in per_turn_keys)
+                has_recall = any(metrics.get(f'turn{t}_recall') is not None for t in per_turn_keys)
+                if has_ndcg:
+                    header += f" {'nDCG':>6}"
+                if has_mrr:
+                    header += f" {'MRR':>6}"
+                if has_recall:
+                    header += f" {'Recall':>7}"
+                print(header)
+                print("-" * len(header))
+                for t in per_turn_keys:
+                    prefix = f"turn{t}"
+                    line = f"{t:>4} {int(metrics.get(f'{prefix}_n', 0)):>5} {metrics.get(f'{prefix}_local_hit_rate', 0)*100:>6.1f}% {metrics.get(f'{prefix}_prediction_hit_rate', 0)*100:>6.1f}%"
+                    if has_ndcg and metrics.get(f'{prefix}_ndcg') is not None:
+                        line += f" {metrics[f'{prefix}_ndcg']:>6.3f}"
+                    if has_mrr and metrics.get(f'{prefix}_mrr') is not None:
+                        line += f" {metrics[f'{prefix}_mrr']:>6.3f}"
+                    if has_recall and metrics.get(f'{prefix}_recall') is not None:
+                        line += f" {metrics[f'{prefix}_recall']:>7.3f}"
+                    print(line)
+
         # Learning progression
         if len(self.results["anchor_snapshots"]) > 0:
             final_anchors = self.results["anchor_snapshots"][-1]
@@ -1201,6 +1233,15 @@ class HybridVDBBenchmark:
 
             # Analyze
             self.analyze_results()
+
+            # Per Step 4: Save gate status (including per-anchor thresholds)
+            # after all queries so we can inspect anchor-specific adaptation.
+            if self.variant not in ("local_full", "random_3pct"):
+                try:
+                    gate_status = self.router._hybrid_gate.status()
+                    self.results["gate_status"] = gate_status
+                except Exception as e:
+                    print(f"[WARN] Could not capture gate status: {e}")
 
             # Visualize
             self.visualizer.generate_plots(self.results)

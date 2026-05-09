@@ -172,6 +172,12 @@ class Config:
     GATE_MIN_THRESHOLD = 0.50     # Floor for adaptive threshold
     GATE_MAX_THRESHOLD = 0.98     # Ceiling for adaptive threshold (was 0.95)
 
+    # Per Step 4: Per-anchor adaptive thresholds
+    # When True, HybridGate uses AnchorAwareThreshold which maintains
+    # separate adaptive thresholds per anchor basin, with global fallback
+    # for new anchors (minimum 10 outcomes before anchor-specific threshold).
+    PER_ANCHOR_THRESHOLD = True
+
 # ═══════════════════════════════════════════════════════════════════════════════
     # SHADOW PROBE CALIBRATION (Phase 5.7)
     # ═══════════════════════════════════════════════════════════════════════════════
@@ -357,6 +363,7 @@ GATE_STEP_UP = config.GATE_STEP_UP
 GATE_STEP_DOWN = config.GATE_STEP_DOWN
 GATE_MIN_THRESHOLD = config.GATE_MIN_THRESHOLD
 GATE_MAX_THRESHOLD = config.GATE_MAX_THRESHOLD
+PER_ANCHOR_THRESHOLD = config.PER_ANCHOR_THRESHOLD
 # Per Phase 5.7: Shadow probe calibration constants
 CALIBRATION_COLD_QUERIES = config.CALIBRATION_COLD_QUERIES
 CALIBRATION_WARMUP_QUERIES = config.CALIBRATION_WARMUP_QUERIES

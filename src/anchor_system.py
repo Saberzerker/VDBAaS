@@ -62,13 +62,23 @@ DEFAULT_EPSILON = 0.05
 # Default max_radius — will be overridden by configure_from_corpus_shape()
 DEFAULT_MAX_RADIUS = 0.12
 
-# Per query-count exponential decay
-# lambda^Delta_q: lambda=0.95 means 5% decay per query gap
+# Per co-evolutionary loop: confidence-based decay
+# Non-linear decay: half_life = max(10, confidence * 100)
+# confidence=1.0 → half_life=100 queries (strong, decays slowly)
+# confidence=0.1 → half_life=10 queries (weak, decays fast)
+# decay_factor = 0.5^(delta_q / half_life)
+CONFIDENCE_FLOOR = 0.01       # Absolute minimum confidence (never fully dead)
+CONFIDENCE_EVICT_FLOOR = 0.02 # Evict anchor below this confidence
+CONFIDENCE_INITIAL = 0.5      # Neutral starting confidence
+ALPHA_HIT = 0.1               # EMA learning rate for hits (slow)
+ALPHA_MISS = 0.15             # EMA learning rate for misses (slightly faster, asymmetric)
+
+# Legacy constants kept for backward compat (no longer used in core logic)
 DECAY_LAMBDA_WEAK = 0.95
 DECAY_LAMBDA_MEDIUM = 0.98
 DECAY_LAMBDA_STRONG = 0.995
-DECAY_LAMBDA_PERMANENT = 1.0  # Permanent anchors never decay
-DECAY_STRENGTH_FLOOR = 0.05  # Per Bug #4: prune threshold (was 0.1)
+DECAY_LAMBDA_PERMANENT = 1.0
+DECAY_STRENGTH_FLOOR = 0.05
 
 
 class AnchorType(Enum):
@@ -100,7 +110,8 @@ class Anchor:
 
     query_id: str
     query_text: str
-    strength: float
+    strength: float           # Backward compat alias — now mirrors confidence
+    confidence: float          # EMA confidence [0.01, 1.0] — primary signal
     anchor_type: AnchorType
     created_at: float
     last_accessed: float
@@ -377,7 +388,8 @@ class AnchorSystem:
             n=1,
             query_id=query_id,
             query_text=query_text,
-            strength=1.0,
+            strength=CONFIDENCE_INITIAL,  # mirrors confidence for backward compat
+            confidence=CONFIDENCE_INITIAL,  # EMA confidence [0.01, 1.0]
             anchor_type=AnchorType.WEAK,
             created_at=time.time(),
             last_accessed=time.time(),
@@ -396,8 +408,10 @@ class AnchorSystem:
         self.markov.register_anchor(anchor_id, query_vector)
 
         # Record transition: last_anchor -> new_anchor
+        # Per co-evolutionary loop: weight by source anchor confidence
         if self._last_anchor_id is not None and self._last_anchor_id in self.anchors:
-            self.markov.record_transition(self._last_anchor_id, anchor_id)
+            src_confidence = self.anchors[self._last_anchor_id].confidence
+            self.markov.record_transition(self._last_anchor_id, anchor_id, weight=src_confidence)
         self._last_anchor_id = anchor_id
         self.markov.set_last_anchor(anchor_id)
 
@@ -454,8 +468,10 @@ class AnchorSystem:
         self.markov.update_anchor_centroid(anchor_id, anchor.centroid)
 
         # Record transition if this is a different anchor from last query
+        # Per co-evolutionary loop: weight by source anchor confidence
         if self._last_anchor_id is not None and self._last_anchor_id != anchor_id:
-            self.markov.record_transition(self._last_anchor_id, anchor_id)
+            src_confidence = self.anchors[self._last_anchor_id].confidence
+            self.markov.record_transition(self._last_anchor_id, anchor_id, weight=src_confidence)
         self._last_anchor_id = anchor_id
         self.markov.set_last_anchor(anchor_id)
 
@@ -508,8 +524,11 @@ class AnchorSystem:
         # If the closest anchor is farther than epsilon, create a new anchor.
         if best_id is not None and best_dist <= self._epsilon:
             # Per Phase 3: record transition for matched anchor
-            if self._last_anchor_id is not None and self._last_anchor_id != best_id:
-                self.markov.record_transition(self._last_anchor_id, best_id)
+            # Per co-evolutionary loop: weight by source anchor confidence
+            # Guard: _last_anchor_id may have been evicted by decay
+            if self._last_anchor_id is not None and self._last_anchor_id != best_id and self._last_anchor_id in self.anchors:
+                src_confidence = self.anchors[self._last_anchor_id].confidence
+                self.markov.record_transition(self._last_anchor_id, best_id, weight=src_confidence)
             self._last_anchor_id = best_id
             self.markov.set_last_anchor(best_id)
             return best_id
@@ -529,18 +548,21 @@ class AnchorSystem:
         noise_scale: float = 0.15,
         query_num: int = 0,
     ) -> List[np.ndarray]:
-        """
-        Generate predictions using Markov transitions first, centroid-noise fallback.
+        """Generate predictions using collaborative anchor distribution.
 
-        Per Bug #3 fix: previous implementation used pure random noise
-        (centroid + Gaussian) which never matched queries (PREDICTION_SIMILARITY_THRESHOLD=0.85
-        unreachable with noise_scale=0.15 in 768D). Now uses:
+        ALL anchors contribute to every prediction, weighted by confidence
+        and recency. The result is a probability distribution over target
+        anchors — not a vote, not a static top-k.
 
-        1. Markov-first: predict_next_vectors() returns centroids of likely
-           next anchors, weighted by transition probability. These are REAL
-           query regions the system has already seen — high match probability.
-        2. Centroid-guided fallback: when Markov has no transitions (cold start),
-           interpolate between anchor centroid and cluster centroid with noise.
+        Why ALL anchors (not just strong):
+        - At cold start, ALL anchors are weak (confidence ≈ 0.5).
+          Requiring strong anchors would force fallback to noise for every
+          query during the most critical learning phase.
+        - Confidence weighting IS the quality filter: weak anchors contribute
+          ≈5% of the distribution, strong anchors contribute ≈50%.
+        - As anchors strengthen or decay, the distribution shifts naturally.
+        - Reactive caching is the safety net: wrong predictions just waste
+          a few cloud prefetch calls. T2 still fills via reactive cache.
 
         Based on: Markov prefetch [Cortex, arXiv 2025]; Laplace-smoothed
         transitions with semantic prior (THEORY.md §Q2).
@@ -552,20 +574,55 @@ class AnchorSystem:
         anchor = self.anchors[anchor_id]
         anchor_vec = anchor.centroid
 
-        predictions = []
+        # ─── Collaborative prediction: ALL anchors contribute ───
+        # Exclude current anchor (we want transitions TO other anchors)
+        other_anchors = [a for a in self.anchors.values() if a.id != anchor_id]
 
-        # ─── TIER 1: Markov-informed predictions ───
+        if len(other_anchors) >= 1:
+            distribution = {}  # target_anchor_id -> weighted_probability
+
+            for src_anchor in other_anchors:
+                src_confidence = src_anchor.confidence
+                src_recency = 1.0 / (1 + self.global_query_count - src_anchor.last_access_query_num)
+                src_weight = src_confidence * src_recency
+
+                probs = self.markov.get_transition_probs(src_anchor.id)
+                for target_id, prob in probs.items():
+                    if target_id in self.anchors:
+                        distribution[target_id] = distribution.get(target_id, 0) + src_weight * prob
+
+            if distribution:
+                # Normalize to probability distribution
+                total = sum(distribution.values())
+                if total > 1e-10:
+                    for target_id in distribution:
+                        distribution[target_id] /= total
+
+                    # Sort by probability (highest first)
+                    sorted_targets = sorted(distribution.items(), key=lambda x: -x[1])
+
+                    # Take top-k target centroids as predictions
+                    predictions = []
+                    for target_id, prob in sorted_targets[:count]:
+                        if target_id in self.anchors:
+                            predictions.append(self.anchors[target_id].centroid.copy())
+
+                    if predictions:
+                        logger.info(
+                            f"[PREDICTIONS] Collaborative: {len(predictions)} predictions "
+                            f"from {len(other_anchors)} anchors, "
+                            f"top_prob={sorted_targets[0][1]:.3f}"
+                        )
+                        anchor.predictions = predictions
+                        return predictions
+
+        # ─── Fallback: single-anchor Markov ───
+        # Used when no other anchors exist (query 1) or no transitions yet
         markov_preds = self.markov.predict_next_vectors(anchor_id, top_k=count)
         if markov_preds:
-            for pred_centroid, prob in markov_preds:
-                predictions.append(pred_centroid)
-            logger.info(
-                f"[PREDICTIONS] Generated {len(predictions)} Markov predictions "
-                f"from anchor #{anchor_id}"
-            )
+            predictions = [centroid for centroid, prob in markov_preds]
             # Pad with centroid-interpolated if fewer than count
             while len(predictions) < count:
-                # Interpolate toward highest-prob Markov target
                 top_target = markov_preds[0][0]
                 alpha = np.random.uniform(0.3, 0.7)
                 interp = alpha * top_target + (1 - alpha) * anchor_vec
@@ -577,19 +634,16 @@ class AnchorSystem:
             anchor.predictions = predictions[:count]
             return predictions[:count]
 
-        # ─── TIER 2: Centroid-guided noise (cold start fallback) ───
-        # Per check #2: noise_scale is corpus-adaptive. Default parameter
-        # is overridden by the caller (router passes NOISE_SCALE_COLD/WARMUP).
-        # But even the caller's value should scale with the embedding space.
-        # Scale noise proportionally to epsilon (corpus-adaptive measure).
+        # ─── Last resort: centroid-guided noise ───
+        # Only reached when query 1 has no Markov transitions at all
         adaptive_noise = max(noise_scale, self._epsilon * 0.5)
 
         if centroid is not None:
-            # Centroid-guided: interpolate between anchor and cluster centroid
             total_predictions = anchor.hits + anchor.misses
             success_rate = anchor.hits / max(total_predictions, 1)
             momentum = 0.5 + (0.4 * success_rate)
 
+            predictions = []
             for i in range(count):
                 pred = momentum * centroid + (1 - momentum) * anchor_vec
                 noise = np.random.normal(0, adaptive_noise, pred.shape)
@@ -604,7 +658,7 @@ class AnchorSystem:
                 f"noise={adaptive_noise:.3f})"
             )
         else:
-            # Random walk around anchor centroid (last resort)
+            predictions = []
             for i in range(count):
                 noise = np.random.normal(0, adaptive_noise * 2, anchor_vec.shape)
                 pred = anchor_vec + noise
@@ -731,41 +785,60 @@ class AnchorSystem:
     # ═══════════════════════════════════════════════════════════
 
     def strengthen_anchor(self, anchor_id: int, reward: float = 1.0):
-        """Strengthen anchor after correct prediction."""
+        """Strengthen anchor after correct prediction.
+
+        Per co-evolutionary loop: EMA update toward 1.0 on hit.
+        confidence_new = alpha_hit * 1.0 + (1 - alpha_hit) * confidence_old
+        Asymmetric: alpha_hit=0.1 (slow learning on hits).
+        """
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
 
-        old_strength = anchor.strength
-        anchor.strength += reward
+        old_confidence = anchor.confidence
+        # EMA update: confidence moves toward 1.0 on hit
+        anchor.confidence = ALPHA_HIT * 1.0 + (1 - ALPHA_HIT) * anchor.confidence
+        anchor.confidence = min(1.0, anchor.confidence)  # cap at 1.0
+        anchor.strength = anchor.confidence  # keep in sync for backward compat
         anchor.hits += 1
         anchor.last_accessed = time.time()
 
         old_type = anchor.anchor_type
         anchor.anchor_type = self._determine_anchor_type(anchor)
 
-        # Propagate to parent
+        # Propagate to parent (scaled by parent alpha)
         if anchor.parent_id is not None and anchor.parent_id in self.anchors:
             parent = self.anchors[anchor.parent_id]
-            parent.strength += reward * 0.5
+            parent.confidence = ALPHA_HIT * 1.0 + (1 - ALPHA_HIT) * parent.confidence
+            parent.confidence = min(1.0, parent.confidence)
+            parent.strength = parent.confidence
             parent.anchor_type = self._determine_anchor_type(parent)
 
         logger.info(
             f"[REINFORCE] Anchor #{anchor_id}: "
-            f"{old_strength:.1f} -> {anchor.strength:.1f} "
+            f"confidence {old_confidence:.3f} -> {anchor.confidence:.3f} "
             f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
     def weaken_anchor(self, anchor_id: int, penalty: float = 0.5):
-        """Weaken anchor after incorrect prediction."""
+        """Weaken anchor after incorrect prediction or gate rejection.
+
+        Per co-evolutionary loop: EMA update toward 0.0 on miss.
+        confidence_new = alpha_miss * 0.0 + (1 - alpha_miss) * confidence_old
+        Asymmetric: alpha_miss=0.15 (faster learning on misses).
+        Floor at CONFIDENCE_FLOOR=0.01 — anchors never fully die from weakening alone.
+        """
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
 
-        old_strength = anchor.strength
-        anchor.strength = max(0.0, anchor.strength - penalty)
+        old_confidence = anchor.confidence
+        # EMA update: confidence moves toward 0.0 on miss
+        anchor.confidence = (1 - ALPHA_MISS) * anchor.confidence
+        anchor.confidence = max(CONFIDENCE_FLOOR, anchor.confidence)  # floor at 0.01
+        anchor.strength = anchor.confidence  # keep in sync
         anchor.misses += 1
 
         old_type = anchor.anchor_type
@@ -773,25 +846,25 @@ class AnchorSystem:
 
         logger.debug(
             f"[WEAKEN] Anchor #{anchor_id}: "
-            f"{old_strength:.1f} -> {anchor.strength:.1f} "
+            f"confidence {old_confidence:.3f} -> {anchor.confidence:.3f} "
             f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
     def _determine_anchor_type(self, anchor: Anchor) -> AnchorType:
-        """Determine anchor type from attempts and hit-rate."""
-        attempts = anchor.hits + anchor.misses
-        hit_rate = (anchor.hits / attempts) if attempts > 0 else 0.0
+        """Determine anchor type from EMA confidence.
 
-        if (
-            attempts >= PERMANENT_ANCHOR_MIN_ATTEMPTS
-            and hit_rate >= PERMANENT_ANCHOR_HIT_RATE
-        ):
+        Per co-evolutionary loop: confidence-based thresholds replace
+        the old hit-rate + attempts thresholds. Confidence is the primary
+        signal — it already encodes hit/miss history via EMA.
+        """
+        if anchor.confidence >= 0.80:
             return AnchorType.PERMANENT
-        if attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate > STRONG_ANCHOR_HIT_RATE:
+        elif anchor.confidence >= 0.50:
             return AnchorType.STRONG
-        if attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate >= MEDIUM_ANCHOR_HIT_RATE:
+        elif anchor.confidence >= 0.25:
             return AnchorType.MEDIUM
-        return AnchorType.WEAK
+        else:
+            return AnchorType.WEAK
 
     # ═══════════════════════════════════════════════════════════
     # DECAY & EVICTION (QUERY-COUNT EXPONENTIAL DECAY)
@@ -799,53 +872,56 @@ class AnchorSystem:
 
     def decay_anchors_by_query_count(self, current_query_num: int) -> int:
         """
-        Decay anchors using query-count exponential decay. Thread-safe.
+        Decay ALL anchors using non-linear query-count decay. Thread-safe.
 
-        Per Bug #3 fix: only decay anchors that had prediction misses.
-        Anchors with hits are strengthened via strengthen_anchor() instead.
-        Anchors with no predictions this cycle are left alone (no decay).
+        Per co-evolutionary loop: every anchor decays, not just those with misses.
+        Decay rate is proportional to confidence — strong anchors decay slowly,
+        weak anchors decay fast. This prevents immortal zero-miss anchors.
+
+        half_life = max(10, confidence * 100)
+        decay_factor = 0.5^(delta_q / half_life)
+
+        Evict at confidence < 0.02 (CONFIDENCE_EVICT_FLOOR).
         """
         to_remove = []
 
         with self.lock:
             for anchor_id, anchor in self.anchors.items():
-                # Per Bug #3: only decay anchors with recent misses
-                if anchor.misses == 0:
-                    continue  # No misses — don't decay
+                if anchor.anchor_type == AnchorType.PERMANENT:
+                    continue  # Permanent anchors never decay
 
                 delta_q = current_query_num - anchor.last_access_query_num
                 if delta_q <= 0:
                     continue
 
-                if anchor.anchor_type == AnchorType.PERMANENT:
-                    continue
-                elif anchor.anchor_type == AnchorType.STRONG:
-                    lam = DECAY_LAMBDA_STRONG
-                elif anchor.anchor_type == AnchorType.MEDIUM:
-                    lam = DECAY_LAMBDA_MEDIUM
-                else:
-                    lam = DECAY_LAMBDA_WEAK
+                # Non-linear decay: half-life proportional to confidence
+                # confidence=1.0 → half_life=100 queries (strong, decays slowly)
+                # confidence=0.1 → half_life=10 queries (weak, decays fast)
+                half_life = max(10, anchor.confidence * 100)
+                decay_factor = 0.5 ** (delta_q / half_life)
 
-                decay_factor = lam**delta_q
-                anchor.strength *= decay_factor
+                anchor.confidence *= decay_factor
+                anchor.confidence = max(CONFIDENCE_FLOOR, anchor.confidence)
+                anchor.strength = anchor.confidence  # keep in sync
                 anchor.last_access_query_num = current_query_num
 
-                # Per Bug #4: prune at 0.05 with Markov cleanup
-                if anchor.strength < DECAY_STRENGTH_FLOOR:
+                # Evict at floor
+                if anchor.confidence < CONFIDENCE_EVICT_FLOOR:
                     to_remove.append(anchor_id)
 
-            # Per Bug #4: remove pruned anchors + clean Markov
+            # Remove pruned anchors + clean Markov
             for aid in to_remove:
                 del self.anchors[aid]
                 self.markov.remove_anchor(aid)
                 logger.debug(
                     f"[DECAY] Removed Anchor #{aid} "
-                    f"(strength < {DECAY_STRENGTH_FLOOR}, Markov cleaned)"
+                    f"(confidence < {CONFIDENCE_EVICT_FLOOR}, Markov cleaned)"
                 )
 
         if to_remove:
             logger.info(
-                f"[DECAY] Removed {len(to_remove)} decayed anchors (query-count decay)"
+                f"[DECAY] Removed {len(to_remove)} decayed anchors "
+                f"(non-linear confidence decay)"
             )
 
         return len(to_remove)
@@ -865,6 +941,19 @@ class AnchorSystem:
             for anchor in self.anchors.values()
             if anchor.anchor_type in [AnchorType.STRONG, AnchorType.PERMANENT]
         ]
+
+    def get_dead_anchor_id(self) -> Optional[int]:
+        """Return anchor_id with confidence < eviction floor, for T2 cascade cleanup."""
+        for aid, anchor in self.anchors.items():
+            if anchor.confidence < CONFIDENCE_EVICT_FLOOR:
+                return aid
+        return None
+
+    def get_confidence(self, anchor_id: int) -> Optional[float]:
+        """Return anchor confidence for T2 eviction priority."""
+        if anchor_id in self.anchors:
+            return self.anchors[anchor_id].confidence
+        return None
 
     def get_anchor_by_id(self, anchor_id: int) -> Optional[Anchor]:
         """Get specific anchor by ID."""

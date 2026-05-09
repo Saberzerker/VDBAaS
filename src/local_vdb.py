@@ -208,6 +208,14 @@ class LocalVDB:
         """
         return self.storage.get_weakest_dynamic_vector()
 
+    def set_anchor_weight_callback(self, callback):
+        """Register callback for anchor-weight-based T2 eviction.
+
+        Per co-evolutionary loop: T2 eviction uses anchor confidence
+        to decide which documents to evict. Delegates to storage_engine.
+        """
+        self.storage.set_anchor_weight_callback(callback)
+
     def update_dynamic_weight(self, vec_id: str, delta: float):
         """
         Update vector weight (add/remove stars).

@@ -35,6 +35,7 @@ from src.config import (
     NEIGHBORHOOD_THRESHOLD_ADMISSION,
     NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP,
 )
+from src.anchor_system import CONFIDENCE_EVICT_FLOOR
 from src.quantization import INT8Quantizer
 
 logger = logging.getLogger(__name__)
@@ -117,6 +118,9 @@ class StorageEngine:
 
         # FIXED CAPACITY
         self.dynamic_capacity = config.DYNAMIC_LAYER_CAPACITY
+
+        # Per co-evolutionary loop: anchor weight callback for T2 eviction
+        self._anchor_weight_callback = None  # Set by HybridRouter
 
         # âœ… OPTIMIZATION 3: INT8 Quantization
         self.use_quantization = getattr(config, "USE_QUANTIZATION", False)
@@ -545,11 +549,15 @@ class StorageEngine:
                         return diagnostics
 
             if not self.has_dynamic_space(1):
-                weakest_id = self.get_weakest_dynamic_vector()
-                if not weakest_id:
+                # Per co-evolutionary loop: try anchor-weight eviction first,
+                # fall back to weight-based eviction if no callback registered
+                evict_id = self._evict_by_anchor_strength()
+                if not evict_id:
+                    evict_id = self.get_weakest_dynamic_vector()
+                if not evict_id:
                     diagnostics["cache_insert_failed_count"] = 1
                     return diagnostics
-                self.delete_dynamic(weakest_id)
+                self.delete_dynamic(evict_id)
                 diagnostics["cache_evicted_count"] = 1
 
             try:
@@ -866,6 +874,66 @@ class StorageEngine:
                 )
 
             return weakest_id
+
+    def set_anchor_weight_callback(self, callback):
+        """Register callback for anchor-weight-based eviction.
+
+        Per co-evolutionary loop: T2 eviction uses anchor confidence
+        to decide which documents to evict. The callback is the
+        AnchorSystem instance, which provides get_confidence() and
+        get_dead_anchor_id().
+        """
+        self._anchor_weight_callback = callback
+
+    def _evict_by_anchor_strength(self) -> Optional[str]:
+        """Evict document from weakest anchor. Uses anchor_id metadata index.
+
+        Per co-evolutionary loop: T2 eviction prioritizes documents from
+        low-confidence anchors. When an anchor dies (confidence < 0.02),
+        ALL its documents are evicted (cascade).
+
+        Priority:
+        1. If any anchor has confidence < 0.02 (eviction floor), evict its docs
+        2. Otherwise, evict the document whose anchor has lowest confidence
+        """
+        if not self._anchor_weight_callback:
+            return None  # No callback registered, fall back to weight-based eviction
+
+        # Check for dead anchors first (confidence < eviction floor)
+        dead_anchor_id = self._anchor_weight_callback.get_dead_anchor_id()
+        if dead_anchor_id is not None:
+            # Evict documents from dead anchor (cascade)
+            anchor_key = str(dead_anchor_id)
+            dead_docs = list(self.metadata_index.get("anchor_id", {}).get(anchor_key, set()))
+            if dead_docs:
+                evict_id = dead_docs[0]
+                logger.debug(
+                    f"[EVICTION] Cascading: evicting doc {evict_id} from "
+                    f"dead anchor #{dead_anchor_id} (confidence < {CONFIDENCE_EVICT_FLOOR})"
+                )
+                return evict_id
+
+        # Find document from weakest anchor
+        weakest_doc = None
+        weakest_confidence = float('inf')
+
+        for vid, meta in self.dynamic_metadata.items():
+            if vid in self.deleted_ids:
+                continue
+            anchor_id = meta.get("anchor_id")
+            if anchor_id is not None:
+                confidence = self._anchor_weight_callback.get_confidence(anchor_id)
+                if confidence is not None and confidence < weakest_confidence:
+                    weakest_confidence = confidence
+                    weakest_doc = vid
+
+        if weakest_doc:
+            logger.debug(
+                f"[EVICTION] Anchor-weight: evicting doc {weakest_doc} "
+                f"(anchor confidence={weakest_confidence:.3f})"
+            )
+
+        return weakest_doc
 
     def update_dynamic_weight(self, vec_id: str, delta: float):
         """Update vector weight (reinforcement learning)."""

@@ -38,7 +38,6 @@ import threading
 from collections import deque
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -423,6 +422,110 @@ class AdaptiveThreshold:
         }
 
 
+class AnchorAwareThreshold:
+    """Per-anchor adaptive thresholds with global fallback.
+
+    Each anchor (semantic basin) gets its own AdaptiveThreshold that adapts
+    based on local outcomes for queries belonging to that anchor. This allows
+    well-established anchors (high confidence, many hits) to lower their
+    thresholds (serve more locally from that basin), while uncertain anchors
+    keep higher thresholds (route to cloud until proven).
+
+    When a query doesn't belong to any anchor, the global threshold is used.
+
+    Based on: Per-topic adaptive thresholds proven effective in session
+    retrieval [Voskarides et al., 2020]; anchor basins as topic proxies
+    per THEORY.md §Q1.
+
+    Failure modes:
+    - New anchors start at global threshold (safe default).
+    - Anchor thresholds are clamped to [global_min, global_max] to prevent
+      drift beyond reasonable bounds.
+    - If an anchor has < MIN_ANCHOR_OUTCOMES outcomes, its threshold
+      reverts to global (insufficient data).
+    """
+
+    # Minimum outcomes before an anchor gets its own threshold
+    MIN_ANCHOR_OUTCOMES = 10
+
+    def __init__(
+        self,
+        global_threshold: AdaptiveThreshold,
+    ):
+        self._global = global_threshold
+        self._anchor_thresholds: Dict[int, AdaptiveThreshold] = {}
+        self._lock = threading.Lock()
+
+    def get_threshold(self, anchor_id: Optional[int] = None) -> float:
+        """Get the effective threshold for a query.
+
+        If anchor_id is provided and the anchor has enough outcomes,
+        return the anchor-specific threshold. Otherwise, return global.
+
+        Per anchor policy / Tier 2 bounded admission: anchors with high
+        precision (well-established basins) get lower thresholds, allowing
+        more local serving. Anchors with low precision get higher thresholds,
+        routing uncertain queries to cloud.
+        """
+        if anchor_id is None:
+            return self._global.threshold
+
+        with self._lock:
+            anchor_thr = self._anchor_thresholds.get(anchor_id)
+            if anchor_thr is None:
+                return self._global.threshold
+            # Anchor must have enough outcomes to trust its own threshold
+            if anchor_thr._query_count < self.MIN_ANCHOR_OUTCOMES:
+                return self._global.threshold
+            return anchor_thr.threshold
+
+    def record_outcome(
+        self,
+        gate_signal: float,
+        was_relevant: bool,
+        anchor_id: Optional[int] = None,
+    ) -> None:
+        """Record outcome to both global and anchor-specific thresholds.
+
+        Global always gets the outcome (for baseline calibration).
+        Anchor-specific also gets it (for per-basin adaptation).
+
+        Per anchor policy / per-anchor adaptive thresholds: each basin
+        learns its own precision characteristics independently.
+        """
+        # Always record to global threshold
+        self._global.record_outcome(gate_signal, was_relevant)
+
+        # Also record to anchor-specific threshold if anchor is known
+        if anchor_id is not None:
+            with self._lock:
+                if anchor_id not in self._anchor_thresholds:
+                    # New anchor: start from current global threshold
+                    # Per anchor policy: inherit global as starting point
+                    self._anchor_thresholds[anchor_id] = AdaptiveThreshold(
+                        initial_threshold=self._global.threshold,
+                        target_precision=self._global.target_precision,
+                        window_size=self._global.window_size,
+                        step_up=self._global.step_up,
+                        step_down=self._global.step_down,
+                        min_threshold=self._global.min_threshold,
+                        max_threshold=self._global.max_threshold,
+                    )
+                self._anchor_thresholds[anchor_id].record_outcome(gate_signal, was_relevant)
+
+    def status(self) -> Dict:
+        """Return status of global and per-anchor thresholds."""
+        anchor_status = {}
+        with self._lock:
+            for aid, thr in self._anchor_thresholds.items():
+                anchor_status[str(aid)] = thr.status()
+        return {
+            "global": self._global.status(),
+            "anchor_thresholds": anchor_status,
+            "n_anchors_with_thresholds": len(self._anchor_thresholds),
+        }
+
+
 class HybridGate:
     """BM25+cosine hybrid gate for local serving decisions.
 
@@ -437,8 +540,14 @@ class HybridGate:
     If gate_signal >= adaptive_threshold: serve locally.
     Else: fall through to cloud.
 
+    Step 4: Per-anchor adaptive thresholds. Each anchor (semantic basin) gets
+    its own AdaptiveThreshold. Well-established anchors lower their thresholds
+    (serve more locally), uncertain anchors keep higher thresholds (route to
+    cloud). Falls back to global threshold for queries without an anchor.
+
     Based on: BM25 [Robertson & Zaragoza, 2009]; hybrid fusion proven
     effective in BEIR [Thakur et al., 2021] where sparse+dense > either alone.
+    Per-topic adaptive thresholds per Voskarides et al. (2020).
 
     Compute: ~0.1ms per query (BM25 scoring for 10 docs). No GPU required.
     Expected output shape: scalar gate_signal in [0, 1].
@@ -473,6 +582,8 @@ class HybridGate:
             min_threshold=GATE_MIN_THRESHOLD,
             max_threshold=GATE_MAX_THRESHOLD,
         )
+        # Per anchor policy / Step 4: anchor-aware thresholds
+        self.anchor_aware_threshold = AnchorAwareThreshold(self.adaptive_threshold)
         self._indexed = False
 
     def index_corpus(self, doc_texts: Dict[str, str]) -> None:
@@ -485,6 +596,7 @@ class HybridGate:
         query_text: str,
         doc_ids: List[str],
         cosine_scores: List[float],
+        anchor_id: Optional[int] = None,
     ) -> Tuple[float, bool, Dict]:
         """Evaluate the hybrid gate for a local serving decision.
 
@@ -492,6 +604,9 @@ class HybridGate:
             query_text: query string for BM25 scoring.
             doc_ids: document IDs (must be in BM25 index).
             cosine_scores: cosine similarity scores from FAISS (same order as doc_ids).
+            anchor_id: optional anchor ID for per-anchor threshold lookup.
+                If provided and the anchor has enough outcomes, uses the
+                anchor-specific threshold instead of the global one.
 
         Returns:
             (gate_signal, should_serve_locally, diagnostics_dict)
@@ -499,10 +614,12 @@ class HybridGate:
         The gate_signal is the weighted combination:
             gate_signal = alpha * max(cosine_scores) + (1 - alpha) * normalize(max_bm25)
 
-        should_serve_locally is True if gate_signal >= adaptive_threshold.
+        should_serve_locally is True if gate_signal >= threshold.
+        Threshold is anchor-specific if anchor_id is provided and has enough
+        outcomes; otherwise falls back to global threshold.
 
         Diagnostics dict contains: gate_signal, best_cosine, best_bm25,
-        alpha, threshold, gate_type.
+        alpha, threshold, gate_type, anchor_id.
         """
         if not doc_ids or not cosine_scores:
             return 0.0, False, {"gate_type": "empty", "reason": "no_local_results"}
@@ -524,8 +641,11 @@ class HybridGate:
         # Hybrid gate signal: alpha * cosine + (1 - alpha) * bm25_norm
         gate_signal = self.alpha * best_cosine + (1 - self.alpha) * best_bm25_norm
 
+        # Per anchor policy / Step 4: use anchor-specific threshold if available
+        threshold = self.anchor_aware_threshold.get_threshold(anchor_id)
+
         # Adaptive threshold decision
-        should_serve = gate_signal >= self.adaptive_threshold.threshold
+        should_serve = gate_signal >= threshold
 
         diagnostics = {
             "gate_signal": gate_signal,
@@ -533,20 +653,30 @@ class HybridGate:
             "best_bm25_raw": best_bm25_raw,
             "best_bm25_norm": best_bm25_norm,
             "alpha": self.alpha,
-            "threshold": self.adaptive_threshold.threshold,
+            "threshold": threshold,
             "gate_type": "bm25_cosine_hybrid",
+            "anchor_id": anchor_id,
         }
 
         return gate_signal, should_serve, diagnostics
 
-    def record_outcome(self, gate_signal: float, was_relevant: bool) -> None:
+    def record_outcome(
+        self,
+        gate_signal: float,
+        was_relevant: bool,
+        anchor_id: Optional[int] = None,
+    ) -> None:
         """Record a local serving outcome for adaptive threshold tracking.
+
+        Records to both global and anchor-specific thresholds.
 
         Args:
             gate_signal: the gate signal that was used for the decision.
             was_relevant: True if the locally-served result was in cloud top-k.
+            anchor_id: optional anchor ID for per-anchor threshold adaptation.
         """
-        self.adaptive_threshold.record_outcome(gate_signal, was_relevant)
+        # Per anchor policy / Step 4: record to both global and anchor-specific
+        self.anchor_aware_threshold.record_outcome(gate_signal, was_relevant, anchor_id)
 
     def status(self) -> Dict:
         return {
@@ -554,6 +684,7 @@ class HybridGate:
             "bm25_indexed": self._indexed,
             "corpus_size": self.bm25.corpus_size,
             "adaptive_threshold": self.adaptive_threshold.status(),
+            "anchor_aware_threshold": self.anchor_aware_threshold.status(),
         }
 
 

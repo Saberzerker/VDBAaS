@@ -133,11 +133,19 @@ class MarkovTransitionMatrix:
     # TRANSITION RECORDING
     # ═══════════════════════════════════════════════════════════
 
-    def record_transition(self, from_anchor: int, to_anchor: int):
+    def record_transition(self, from_anchor: int, to_anchor: int, weight: float = 1.0):
         """Record observed transition from_anchor -> to_anchor.
 
-        Per THEORY.md §Q2: increment count[A][B], update probabilities.
-        The first transition from any anchor starts with alpha=1.0 (pure prior).
+        Per co-evolutionary loop: transitions are weighted by source anchor
+        confidence. High-confidence anchors contribute more to transition
+        probabilities than low-confidence anchors. This prevents noisy
+        transitions from weak anchors from polluting the prediction model.
+
+        Args:
+            from_anchor: Source anchor ID
+            to_anchor: Destination anchor ID
+            weight: Confidence weight (default 1.0 for backward compat).
+                Typically set to source anchor's confidence [0.01, 1.0].
         """
         if from_anchor == to_anchor:
             # Self-transitions are not informative for prediction
@@ -147,7 +155,7 @@ class MarkovTransitionMatrix:
             if from_anchor not in self._counts:
                 self._counts[from_anchor] = {}
             self._counts[from_anchor][to_anchor] = (
-                self._counts[from_anchor].get(to_anchor, 0) + 1
+                self._counts[from_anchor].get(to_anchor, 0.0) + weight
             )
 
         logger.debug(

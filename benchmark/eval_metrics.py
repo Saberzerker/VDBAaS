@@ -166,4 +166,44 @@ def summarize_session_metrics(rows: list[dict[str, Any]]) -> dict[str, float]:
     if session_ndcg:
         summary['mean_session_ndcg_at_k'] = _mean(session_ndcg)
 
+    # Per-turn breakdown: metrics by turn number within sessions.
+    # Critical for validating anchor-and-momentum claim: quality improves over turns.
+    per_turn: dict[int, dict[str, list[float]]] = {}
+    for session_rows_for_key in sessions.values():
+        for row in session_rows_for_key:
+            turn = int(row.get('turn_id') or row.get('order_index') or 0)
+            if turn <= 0:
+                continue
+            per_turn.setdefault(turn, {
+                'ndcg': [], 'mrr': [], 'recall': [],
+                'local_hit': [], 'prediction_hit': [],
+            })
+            if row.get('ndcg_at_k') is not None:
+                per_turn[turn]['ndcg'].append(float(row['ndcg_at_k']))
+            if row.get('mrr_at_k') is not None:
+                per_turn[turn]['mrr'].append(float(row['mrr_at_k']))
+            if row.get('recall_at_k') is not None:
+                per_turn[turn]['recall'].append(float(row['recall_at_k']))
+            per_turn[turn]['local_hit'].append(
+                1.0 if row.get('source') in local_sources else 0.0
+            )
+            per_turn[turn]['prediction_hit'].append(
+                1.0 if row.get('prediction_hit') else 0.0
+            )
+
+    # Flatten per-turn into summary dict with turn number in key
+    for turn in sorted(per_turn.keys()):
+        prefix = f"turn{turn}"
+        d = per_turn[turn]
+        n = len(d['local_hit'])
+        summary[f'{prefix}_n'] = float(n)
+        summary[f'{prefix}_local_hit_rate'] = _mean(d['local_hit']) if d['local_hit'] else 0.0
+        summary[f'{prefix}_prediction_hit_rate'] = _mean(d['prediction_hit']) if d['prediction_hit'] else 0.0
+        if d['ndcg']:
+            summary[f'{prefix}_ndcg'] = _mean(d['ndcg'])
+        if d['mrr']:
+            summary[f'{prefix}_mrr'] = _mean(d['mrr'])
+        if d['recall']:
+            summary[f'{prefix}_recall'] = _mean(d['recall'])
+
     return summary

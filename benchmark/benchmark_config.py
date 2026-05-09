@@ -104,6 +104,12 @@ class BenchmarkConfig:
     USE_QUANTIZATION = True  # INT8 compression (4× memory savings)
     PREFETCH_ENABLED = True  # Smart prefetching
 
+    # Per Step 4: Per-anchor adaptive thresholds
+    # When True, HybridGate uses AnchorAwareThreshold which maintains
+    # separate adaptive thresholds per anchor basin, with global fallback
+    # for new anchors (minimum 10 outcomes before anchor-specific threshold).
+    PER_ANCHOR_THRESHOLD = True
+
     # HNSW parameters
     HNSW_M = 16  # Connections per layer
     HNSW_EF_CONSTRUCTION = 200  # Build quality

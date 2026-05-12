@@ -391,7 +391,16 @@ class AdaptiveThreshold:
             self._adapt()
 
     def _adapt(self) -> None:
-        """Adjust threshold based on recent precision."""
+        """Adjust threshold based on recent precision.
+
+        Per pre-flight P1: When ADAPTIVE_GATE=False (config), this is a no-op.
+        Threshold stays at GATE_INITIAL_THRESHOLD for clean ablation.
+        record_outcome() still runs (precision logged for diagnostics).
+        """
+        from src.config import ADAPTIVE_GATE
+        if not ADAPTIVE_GATE:
+            return  # Static threshold mode for benchmark ablation
+
         relevant_count = sum(1 for _, was_rel in self._window if was_rel)
         precision = relevant_count / len(self._window) if self._window else 0.0
 

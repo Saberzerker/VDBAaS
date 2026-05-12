@@ -84,7 +84,7 @@ class Config:
 
     # Cloud artificial latency for testing (when using stub)
     CLOUD_ARTIFICIAL_LATENCY_MS = 200
-    CLOUD_TIMEOUT_SECONDS = 10.0
+    CLOUD_TIMEOUT_SECONDS = 30.0  # Per pre-flight P0: increased from 10s to prevent cloud timeouts
 
     # ═══════════════════════════════════════════════════════════
     # SEARCH PARAMETERS
@@ -178,7 +178,12 @@ class Config:
     # for new anchors (minimum 10 outcomes before anchor-specific threshold).
     PER_ANCHOR_THRESHOLD = True
 
-# ═══════════════════════════════════════════════════════════════════════════════
+    # Per pre-flight P1: When False, _adapt() is a no-op — threshold stays at
+    # GATE_INITIAL_THRESHOLD. record_outcome() still logs precision (diagnostics).
+    # Used for clean ablation in benchmark sweeps. Set True for future directions.
+    ADAPTIVE_GATE = False
+
+    # ═══════════════════════════════════════════════════════════════════════════════
     # SHADOW PROBE CALIBRATION (Phase 5.7)
     # ═══════════════════════════════════════════════════════════════════════════════
     # The hybrid gate's adaptive threshold needs cloud ground truth to calibrate.
@@ -244,6 +249,24 @@ class Config:
 
     # Minimum strength before eviction
     ANCHOR_MIN_STRENGTH = 0.1
+
+    # ═══════════════════════════════════════════════════════════
+    # STEP 7: LOSS-MODULATED CENTROID UPDATES
+    # ═══════════════════════════════════════════════════════════
+    # Per Phase 3 / Step 7 design: replace 1/n incremental mean with
+    # loss-modulated learning rate η = η_base × pred_err × (1-conf).
+    # This is online gradient descent, NOT bandit (three violated assumptions
+    # fixed — see Design Decisions Q7).
+    #
+    # Max possible step: η_base × 0.5 × 1.0 = 0.05 (centroid moves ≤5%).
+    # Score penalty prevents ghost anchors that drift without consequence.
+    # DORMANT state: soft eviction — skipped by matching/prediction but
+    # Markov transitions preserved. Reactive cache catches fallout.
+
+    ANCHOR_LEARNING_RATE_BASE = 0.1       # η_base — max learning rate per update
+    CENTROID_SHIFT_PENALTY = 0.1          # score reduction per unit centroid shift
+    ANCHOR_PARTICIPATION_FLOOR = 0.15     # confidence below → DORMANT
+    ANCHOR_DEATH_FLOOR = 0.02             # confidence below → evict entirely
 
     # ═══════════════════════════════════════════════════════════
     # SEMANTIC CACHE (MOMENTUM-BASED CLUSTERING)
@@ -364,6 +387,7 @@ GATE_STEP_DOWN = config.GATE_STEP_DOWN
 GATE_MIN_THRESHOLD = config.GATE_MIN_THRESHOLD
 GATE_MAX_THRESHOLD = config.GATE_MAX_THRESHOLD
 PER_ANCHOR_THRESHOLD = config.PER_ANCHOR_THRESHOLD
+ADAPTIVE_GATE = config.ADAPTIVE_GATE
 # Per Phase 5.7: Shadow probe calibration constants
 CALIBRATION_COLD_QUERIES = config.CALIBRATION_COLD_QUERIES
 CALIBRATION_WARMUP_QUERIES = config.CALIBRATION_WARMUP_QUERIES
@@ -391,6 +415,11 @@ ANCHOR_EVICT_WEAK_SECONDS = config.ANCHOR_EVICT_WEAK_SECONDS
 ANCHOR_EVICT_MEDIUM_SECONDS = config.ANCHOR_EVICT_MEDIUM_SECONDS
 ANCHOR_EVICT_STRONG_SECONDS = config.ANCHOR_EVICT_STRONG_SECONDS
 ANCHOR_MIN_STRENGTH = config.ANCHOR_MIN_STRENGTH
+# Per Step 7: Loss-modulated centroid update parameters
+ANCHOR_LEARNING_RATE_BASE = config.ANCHOR_LEARNING_RATE_BASE
+CENTROID_SHIFT_PENALTY = config.CENTROID_SHIFT_PENALTY
+ANCHOR_PARTICIPATION_FLOOR = config.ANCHOR_PARTICIPATION_FLOOR
+ANCHOR_DEATH_FLOOR = config.ANCHOR_DEATH_FLOOR
 
 # Semantic cache
 SEMANTIC_DRIFT_THRESHOLD = config.SEMANTIC_DRIFT_THRESHOLD
@@ -433,7 +462,7 @@ TEST_MODE = config.TEST_MODE
 TEST_QUERY_LIMIT = config.TEST_QUERY_LIMIT
 
 # Cloud (add this if missing from Config class)
-CLOUD_TIMEOUT_SECONDS = 30
+CLOUD_TIMEOUT_SECONDS = config.CLOUD_TIMEOUT_SECONDS  # Per P0: 30s
 CLOUD_PROVIDER = config.CLOUD_PROVIDER
 CLOUD_URL = config.CLOUD_URL
 CLOUD_API_KEY = config.CLOUD_API_KEY

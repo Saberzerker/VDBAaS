@@ -68,6 +68,7 @@ class HybridVDBBenchmark:
         top_k: int = 5,
         variant: str = "full_hybrid",
         collection_name: Optional[str] = None,
+        output_name: Optional[str] = None,
     ):
         """
         Initialize benchmark.
@@ -75,12 +76,14 @@ class HybridVDBBenchmark:
         Args:
             test_mode: "quick" (100 queries) or "full" (1000 queries)
             custom_queries_file: Optional path to custom queries
+            output_name: Override output directory name for sweep runs
         """
         self.test_mode = test_mode
         self.custom_queries_file = custom_queries_file
         self.manifest_file = manifest_file
         self.top_k = top_k
         self.variant = variant
+        self.output_name = output_name
         self.workload_dir = resolve_workload_dir(manifest_file=manifest_file)
         self.git_sha = self._get_git_sha()
         self.collection_name = collection_name or (
@@ -131,6 +134,8 @@ class HybridVDBBenchmark:
                 "embedding_model": benchmark_config.EMBEDDING_MODEL,
                 "timestamp": time.time(),
                 "per_anchor_threshold": benchmark_config.PER_ANCHOR_THRESHOLD,
+                "adaptive_gate": False,  # Per P1: static threshold for ablation
+                "gate_threshold_override": None,  # Set if --gate-threshold passed
             },
             "per_query": [],
             "anchor_snapshots": [],
@@ -183,6 +188,10 @@ class HybridVDBBenchmark:
 
     def _resolve_output_dir(self) -> Path:
         """Resolve the benchmark output directory for the active workload/variant."""
+        # Per P2: allow sweep runner to override output name directly
+        if self.output_name:
+            return benchmark_config.RESULTS_DIR / self.output_name
+
         output_dir = benchmark_config.RESULTS_DIR / self.test_mode / self.variant
         if self.manifest_file:
             workload_name = Path(self.manifest_file).resolve().parent.name
@@ -249,6 +258,7 @@ class HybridVDBBenchmark:
                 "collection_name": self.collection_name,
                 "permanent_dir": str(self.permanent_dir),
                 "dynamic_dir": str(self.dynamic_dir),
+                "gate_threshold_override": config.GATE_INITIAL_THRESHOLD if hasattr(config, 'GATE_INITIAL_THRESHOLD') else None,
             }
         )
 
@@ -298,7 +308,7 @@ class HybridVDBBenchmark:
             t1_count = self.local_vdb.get_permanent_count()
             if t1_count == 0:
                 print(f"[FATAL] T1 index is EMPTY at {self.permanent_dir}")
-                print(f"        Expected k-means centroids from seed_permanent_kmeans.py.")
+                print("        Expected k-means centroids from seed_permanent_kmeans.py.")
                 print(f"        Run: python scripts/seed_permanent_kmeans.py"
                       f" --workload-dir {self.workload_dir}")
                 raise SystemExit(1)
@@ -383,7 +393,6 @@ class HybridVDBBenchmark:
         # Connect to cloud (same pattern as seed_permanent_kmeans.py).
         # .env already loaded by Config() in initialize_vdb_system().
         import os as _os
-        from qdrant_client import QdrantClient
 
         client = QdrantClient(
             url=_os.getenv("QDRANT_URL", ""),
@@ -1032,7 +1041,7 @@ class HybridVDBBenchmark:
                 if k.startswith('turn') and k.endswith('_n')
             )
             if per_turn_keys:
-                print(f"\nPER-TURN BREAKDOWN (anchor claim: quality improves over turns):")
+                print("\nPER-TURN BREAKDOWN (anchor claim: quality improves over turns):")
                 header = f"{'Turn':>4} {'N':>5} {'Local%':>7} {'Pred%':>7}"
                 has_ndcg = any(metrics.get(f'turn{t}_ndcg') is not None for t in per_turn_keys)
                 has_mrr = any(metrics.get(f'turn{t}_mrr') is not None for t in per_turn_keys)
@@ -1318,6 +1327,7 @@ Examples:
             "no_prefetch",
             "local_only",
             "cloud_only",
+            "t1_plus_cloud",
             "local_full",
             "random_3pct",
         ],
@@ -1329,8 +1339,22 @@ Examples:
         type=str,
         help="Optional Qdrant collection override. For workload manifests, defaults to a derived workload-specific collection name.",
     )
+    parser.add_argument(
+        "--gate-threshold", type=float, default=None,
+        help="Override GATE_INITIAL_THRESHOLD for sweep runs. Only affects gate-dependent variants.",
+    )
+    parser.add_argument(
+        "--output-name", type=str, default=None,
+        help="Override output directory name for sweep runs.",
+    )
 
     args = parser.parse_args()
+
+    # Per pre-flight P1: if gate-threshold override given, patch config before init
+    if args.gate_threshold is not None:
+        import src.config as cfg_module
+        cfg_module.config.GATE_INITIAL_THRESHOLD = args.gate_threshold
+        cfg_module.GATE_INITIAL_THRESHOLD = args.gate_threshold
 
     # Run benchmark
     benchmark = HybridVDBBenchmark(
@@ -1340,6 +1364,7 @@ Examples:
         top_k=args.top_k,
         variant=args.variant,
         collection_name=args.collection_name,
+        output_name=args.output_name,
     )
     benchmark.run()
 

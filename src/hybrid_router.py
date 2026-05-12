@@ -353,6 +353,11 @@ class HybridRouter:
         if self.routing_mode == "cloud_only":
             return self._search_cloud_only(query_vector, result, start_time, k)
 
+        # Per pre-flight: t1_plus_cloud baseline — check T1 only, fall back to cloud.
+        # Measures contribution of T1 caching alone (no T2, no anchor, no prefetch).
+        if self.routing_mode == "t1_plus_cloud":
+            return self._search_t1_plus_cloud(query_vector, result, start_time, k)
+
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         # STEP 1: Check Anchor Prediction Match
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -1382,6 +1387,72 @@ class HybridRouter:
                 "confidence": cloud_scores[0] if cloud_scores else 0.0,
             }
         )
+        if self.metrics:
+            self.metrics.record_query(
+                source="tier3_cloud",
+                latency_ms=cloud_latency_ms,
+                prefetch_fetched=0,
+                prefetch_skipped=0,
+            )
+        return self._finalize_result(result)
+
+    def _search_t1_plus_cloud(
+        self,
+        query_vector: np.ndarray,
+        result: Dict,
+        start_time: float,
+        k: int,
+    ) -> Dict:
+        """T1-first baseline: check permanent layer, fall back to cloud.
+
+        Measures the contribution of T1 caching alone. No T2, no anchors,
+        no prefetch, no gate. Pure Tier 1 lookup + cloud fallback.
+
+        Based on: simple cache-aside pattern — if cached (T1), serve locally
+        at ~0.1ms; if not, serve from cloud at ~120ms. Shows latency savings
+        from having even a small permanent cache.
+        """
+        # Step 1: Check T1 (permanent layer only)
+        t1_search_start = time.time()
+        t1_ids, t1_scores = self.local_vdb.search_permanent(query_vector, k)
+        t1_latency = (time.time() - t1_search_start) * 1000
+        total_time = (time.time() - start_time) * 1000
+
+        if t1_ids and t1_scores and t1_scores[0] > 0.90:
+            # T1 hit — serve locally
+            result.update({
+                "ids": t1_ids,
+                "scores": t1_scores,
+                "source": "tier1_permanent",
+                "latency_ms": total_time,
+                "tier1_latency_ms": t1_latency,
+                "confidence": float(t1_scores[0]),
+            })
+            if self.metrics:
+                self.metrics.record_query(
+                    source="tier1_permanent",
+                    latency_ms=t1_latency,
+                    prefetch_fetched=0,
+                    prefetch_skipped=0,
+                )
+            return self._finalize_result(result)
+
+        # Step 2: T1 miss — fall back to cloud
+        cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
+            query_vector, k
+        )
+        total_time = (time.time() - start_time) * 1000
+
+        result.update({
+            "ids": cloud_ids,
+            "scores": cloud_scores,
+            "source": "tier3_cloud",
+            "latency_ms": total_time,
+            "tier3_latency_ms": cloud_latency_ms,
+            "confidence": float(cloud_scores[0]) if cloud_scores else 0.0,
+            "t1_checked": True,
+            "t1_hit": False,
+        })
         if self.metrics:
             self.metrics.record_query(
                 source="tier3_cloud",

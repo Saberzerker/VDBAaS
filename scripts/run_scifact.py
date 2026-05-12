@@ -24,6 +24,7 @@ VARIANTS = [
     "parallel_hybrid",
     "full_hybrid",
     "reactive_cache",
+    "t1_plus_cloud",
     "local_only",
     "local_full",
     "random_3pct",

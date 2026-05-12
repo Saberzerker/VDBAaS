@@ -44,6 +44,10 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from src.config import (
+    ANCHOR_LEARNING_RATE_BASE,
+    ANCHOR_PARTICIPATION_FLOOR,
+    ANCHOR_DEATH_FLOOR,
+    CENTROID_SHIFT_PENALTY,
     PREDICTION_SIMILARITY_THRESHOLD,
     PREFETCH_K,
 )
@@ -73,6 +77,12 @@ CONFIDENCE_INITIAL = 0.5      # Neutral starting confidence
 ALPHA_HIT = 0.1               # EMA learning rate for hits (slow)
 ALPHA_MISS = 0.15             # EMA learning rate for misses (slightly faster, asymmetric)
 
+# Per Step 7: Loss-modulated centroid update parameters (from config)
+ETA_BASE = ANCHOR_LEARNING_RATE_BASE     # η_base — max learning rate
+SHIFT_PENALTY = CENTROID_SHIFT_PENALTY   # score reduction per unit centroid shift
+PARTICIPATION_FLOOR = ANCHOR_PARTICIPATION_FLOOR  # below → DORMANT
+DEATH_FLOOR = ANCHOR_DEATH_FLOOR         # below → evict entirely
+
 # Legacy constants kept for backward compat (no longer used in core logic)
 DECAY_LAMBDA_WEAK = 0.95
 DECAY_LAMBDA_MEDIUM = 0.98
@@ -86,6 +96,7 @@ class AnchorType(Enum):
     MEDIUM = "medium"
     STRONG = "strong"
     PERMANENT = "permanent"
+    DORMANT = "dormant"  # Per Step 7: confidence < ANCHOR_PARTICIPATION_FLOOR (soft eviction)
 
 
 @dataclass
@@ -430,37 +441,105 @@ class AnchorSystem:
     def update_anchor(self, anchor_id: int, query_vector: np.ndarray) -> None:
         """Absorb a query vector into an anchor's semantic basin.
 
-        Per THEORY.md §Q1:
-          anchor.n += 1
-          anchor.centroid = ((anchor.n-1)/anchor.n) * anchor.centroid + (1/anchor.n) * query_vector
-          anchor.radius = max(anchor.radius, cosine_dist(query_vector, anchor.centroid))
+        Per Step 7: Loss-modulated centroid update replaces 1/n incremental mean.
+        
+        Algorithm:
+          1. prediction_error = cosine_distance(anchor.centroid, query_vector)
+          2. η = η_base × prediction_error × (1 - anchor.confidence)
+          3. old_centroid = anchor.centroid.copy()
+          4. anchor.centroid += η × (query_vector - anchor.centroid)
+          5. anchor.centroid = normalize(anchor.centroid)  # unit sphere
+          6. centroid_shift = cosine_distance(old_centroid, anchor.centroid)
+          7. anchor.confidence -= CENTROID_SHIFT_PENALTY × centroid_shift
+          8. if anchor.confidence < ANCHOR_PARTICIPATION_FLOOR:
+               anchor.anchor_type = DORMANT
+          9. if anchor.confidence < ANCHOR_DEATH_FLOOR:
+               remove anchor entirely
+        
+        Why NOT bandit: three violated assumptions fixed — see Design Decisions Q7.
+        This is online gradient descent with geometric loss.
 
-        The centroid uses incremental mean (numerically stable).
-        The radius is monotonically non-decreasing — basin only grows.
+        Based on: Online convex optimization [Zinkevich, 2003];
+        HAKES decoupled update [arXiv 2505.12524].
         """
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
+        
+        # Per Step 7: skip DORMANT anchors — they don't absorb queries
+        if anchor.anchor_type == AnchorType.DORMANT:
+            return
+
         old_n = anchor.n
         anchor.n = old_n + 1
 
-        # Incremental mean update: c_new = ((n-1)/n)*c_old + (1/n)*v_new
-        anchor.centroid = (
-            (old_n / anchor.n) * anchor.centroid + (1.0 / anchor.n) * query_vector
-        )
-
+        # ─── Step 7: Loss-modulated centroid update ───
+        # η = η_base × prediction_error × (1 - confidence)
+        # prediction_error: how far this query is from current centroid
+        # (1 - confidence): established anchors move less
+        prediction_error = self._cosine_distance(query_vector, anchor.centroid)
+        
+        # Guard: prediction_error ∈ [0, 2] for unit vectors, typically [0, 0.5]
+        eta = ETA_BASE * prediction_error * (1.0 - anchor.confidence)
+        
+        # Store old centroid for shift measurement
+        old_centroid = anchor.centroid.copy()
+        
+        # Gradient step: move centroid toward query by η fraction
+        # anchor.centroid = (1-η) * old + η * query = old + η * (query - old)
+        anchor.centroid = anchor.centroid + eta * (query_vector - anchor.centroid)
+        
         # Re-normalize centroid to unit sphere (E5 vectors are normalized)
         norm = np.linalg.norm(anchor.centroid)
-        if norm > 0:
+        if norm > 1e-10:
             anchor.centroid = anchor.centroid / norm
+        else:
+            # Degenerate: centroid collapsed to zero — restore old centroid
+            logger.warning(
+                f"[STEP7] Anchor #{anchor_id} centroid collapsed to zero, restoring"
+            )
+            anchor.centroid = old_centroid
+
+        # ─── Step 7: Centroid shift penalty ───
+        # Score (confidence) decreases proportional to how much centroid moved.
+        # Prevents ghost anchors that drift without consequence.
+        centroid_shift = self._cosine_distance(old_centroid, anchor.centroid)
+        
+        old_confidence = anchor.confidence
+        anchor.confidence -= SHIFT_PENALTY * centroid_shift
+        
+        # Floor at CONFIDENCE_FLOOR (0.01) — never fully negative
+        anchor.confidence = max(CONFIDENCE_FLOOR, anchor.confidence)
+        
+        # Keep strength in sync for backward compat
+        anchor.strength = anchor.confidence
+
+        # Update radius: diagnostic-only, capped at epsilon
+        dist = self._cosine_distance(query_vector, anchor.centroid)
+        anchor.radius = min(max(anchor.radius, dist), self._epsilon)
+
+        # ─── Step 7: DORMANT check ───
+        was_dormant = anchor.anchor_type == AnchorType.DORMANT
+        if anchor.confidence < PARTICIPATION_FLOOR:
+            anchor.anchor_type = AnchorType.DORMANT
+            if not was_dormant:
+                logger.info(
+                    f"[STEP7] Anchor #{anchor_id} → DORMANT "
+                    f"(confidence={anchor.confidence:.3f} < floor={PARTICIPATION_FLOOR})"
+                )
+        
+        # ─── Step 7: Death check — evict entirely ───
+        if anchor.confidence < DEATH_FLOOR:
+            logger.info(
+                f"[STEP7] Anchor #{anchor_id} DEATH "
+                f"(confidence={anchor.confidence:.4f} < floor={DEATH_FLOOR}), evicting"
+            )
+            self._evict_anchor(anchor_id)
+            return  # Anchor gone, nothing more to do
 
         # Update radius: max cosine distance from updated centroid
         # Per mega-anchor fix: radius is diagnostic-only, capped at epsilon.
-        # It does NOT affect matching — find_matching_anchor() uses epsilon-only.
-        # Radius is kept for diagnostics (avg_radius in stats) and potential
-        # future use in basin visualization, but anchor assignment is purely
-        # epsilon-gated: dist(query, centroid) <= epsilon → absorb, else → new anchor.
         dist = self._cosine_distance(query_vector, anchor.centroid)
         anchor.radius = min(max(anchor.radius, dist), self._epsilon)
 
@@ -470,10 +549,20 @@ class AnchorSystem:
         # Record transition if this is a different anchor from last query
         # Per co-evolutionary loop: weight by source anchor confidence
         if self._last_anchor_id is not None and self._last_anchor_id != anchor_id:
-            src_confidence = self.anchors[self._last_anchor_id].confidence
-            self.markov.record_transition(self._last_anchor_id, anchor_id, weight=src_confidence)
+            if self._last_anchor_id in self.anchors:
+                src_confidence = self.anchors[self._last_anchor_id].confidence
+                self.markov.record_transition(self._last_anchor_id, anchor_id, weight=src_confidence)
         self._last_anchor_id = anchor_id
         self.markov.set_last_anchor(anchor_id)
+        
+        # ─── Step 7: Diagnostics ───
+        logger.debug(
+            f"[STEP7] Anchor #{anchor_id}: "
+            f"η={eta:.4f} pred_err={prediction_error:.4f} "
+            f"shift={centroid_shift:.4f} "
+            f"conf={old_confidence:.3f}→{anchor.confidence:.3f} "
+            f"type={anchor.anchor_type.value}"
+        )
 
     def belongs_to(
         self,
@@ -514,6 +603,9 @@ class AnchorSystem:
         best_dist = float('inf')
 
         for anchor_id, anchor in self.anchors.items():
+            # Per Step 7: skip DORMANT anchors — they don't participate in matching
+            if anchor.anchor_type == AnchorType.DORMANT:
+                continue
             dist = self._cosine_distance(query_vector, anchor.centroid)
             if dist < best_dist:
                 best_dist = dist
@@ -576,7 +668,11 @@ class AnchorSystem:
 
         # ─── Collaborative prediction: ALL anchors contribute ───
         # Exclude current anchor (we want transitions TO other anchors)
-        other_anchors = [a for a in self.anchors.values() if a.id != anchor_id]
+        # Per Step 7: also exclude DORMANT anchors (soft eviction)
+        other_anchors = [
+            a for a in self.anchors.values()
+            if a.id != anchor_id and a.anchor_type != AnchorType.DORMANT
+        ]
 
         if len(other_anchors) >= 1:
             distribution = {}  # target_anchor_id -> weighted_probability
@@ -856,7 +952,23 @@ class AnchorSystem:
         Per co-evolutionary loop: confidence-based thresholds replace
         the old hit-rate + attempts thresholds. Confidence is the primary
         signal — it already encodes hit/miss history via EMA.
+        
+        Per Step 7: DORMANT is set by update_anchor() when confidence
+        falls below ANCHOR_PARTICIPATION_FLOOR. This method still returns
+        the confidence-based type for non-DORMANT anchors.
         """
+        # Per Step 7: DORMANT is determined by score penalty, not confidence alone.
+        # But if confidence recovers above the participation floor, reactivate.
+        if anchor.anchor_type == AnchorType.DORMANT:
+            if anchor.confidence >= PARTICIPATION_FLOOR:
+                # Reactivated! Fall through to confidence-based classification
+                logger.info(
+                    f"[STEP7] Anchor #{anchor.id} REACTIVATED "
+                    f"(confidence={anchor.confidence:.3f} >= floor={PARTICIPATION_FLOOR})"
+                )
+            else:
+                return AnchorType.DORMANT  # Still dormant
+        
         if anchor.confidence >= 0.80:
             return AnchorType.PERMANENT
         elif anchor.confidence >= 0.50:
@@ -959,6 +1071,35 @@ class AnchorSystem:
         """Get specific anchor by ID."""
         return self.anchors.get(anchor_id)
 
+    def _evict_anchor(self, anchor_id: int) -> None:
+        """Remove an anchor entirely. Per Step 7: death floor eviction.
+        
+        Handles parent/child cleanup and Markov cleanup.
+        Thread-safe: must be called within lock or from locked context.
+        """
+        if anchor_id not in self.anchors:
+            return
+        
+        anchor = self.anchors[anchor_id]
+        
+        # Unlink from parent
+        if anchor.parent_id is not None and anchor.parent_id in self.anchors:
+            parent = self.anchors[anchor.parent_id]
+            if anchor_id in parent.children_ids:
+                parent.children_ids.remove(anchor_id)
+        
+        # Orphan children (they become roots)
+        for child_id in anchor.children_ids:
+            if child_id in self.anchors:
+                self.anchors[child_id].parent_id = None
+        
+        # Note: Markov transitions are preserved (knowledge retained)
+        # The transition matrix keeps stale entries but they'll have
+        # zero weight since the source anchor no longer exists.
+        
+        del self.anchors[anchor_id]
+        logger.debug(f"[STEP7] Evicted anchor #{anchor_id}")
+
     def get_anchor_stats(self) -> Dict:
         """Get comprehensive anchor statistics."""
         if not self.anchors:
@@ -971,18 +1112,21 @@ class AnchorSystem:
                 "avg_radius": 0.0,
             }
 
-        type_counts = {"weak": 0, "medium": 0, "strong": 0, "permanent": 0}
+        type_counts = {"weak": 0, "medium": 0, "strong": 0, "permanent": 0, "dormant": 0}
         total_hits = 0
         total_predictions = 0
         total_strength = 0.0
         total_radius = 0.0
+        dormant_count = 0
 
         for anchor in self.anchors.values():
-            type_counts[anchor.anchor_type.value] += 1
+            type_counts[anchor.anchor_type.value] = type_counts.get(anchor.anchor_type.value, 0) + 1
             total_hits += anchor.hits
             total_predictions += anchor.hits + anchor.misses
             total_strength += anchor.strength
             total_radius += anchor.radius
+            if anchor.anchor_type == AnchorType.DORMANT:
+                dormant_count += 1
 
         n = len(self.anchors)
         prediction_accuracy = (
@@ -1004,6 +1148,12 @@ class AnchorSystem:
             "max_radius": self._max_radius,
             "prediction_threshold": self._prediction_threshold,
             "markov": self.markov.get_stats(),
+            # Per Step 7 diagnostics
+            "dormant_count": dormant_count,
+            "step7_eta_base": ETA_BASE,
+            "step7_shift_penalty": SHIFT_PENALTY,
+            "step7_participation_floor": PARTICIPATION_FLOOR,
+            "step7_death_floor": DEATH_FLOOR,
         }
 
     def get_anchor_graph(self) -> Dict:

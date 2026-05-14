@@ -275,10 +275,13 @@ class HybridVDBBenchmark:
         self.metrics = MetricsTracker()
 
         # Create router
+        # Release-04: true_lru and freq_cache disable prefetch (no anchor-driven prediction)
         prefetch_enabled = benchmark_config.PREFETCH_ENABLED and self.variant not in {
             "no_prefetch",
             "local_only",
             "cloud_only",
+            "true_lru",
+            "freq_cache",
         }
         self.router = HybridRouter(
             local_vdb=self.local_vdb,
@@ -1330,6 +1333,8 @@ Examples:
             "t1_plus_cloud",
             "local_full",
             "random_3pct",
+            "true_lru",         # Release-04: pure LRU eviction, no anchors
+            "freq_cache",       # Release-04: frequency-based caching
         ],
         default="full_hybrid",
         help="Benchmark variant to run",

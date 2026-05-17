@@ -345,6 +345,10 @@ class HybridRouter:
             "cache_tier1_skip_count": 0,        # Per §22 Step 1: doc in Tier 1, already local
             "cache_neighborhood_skip_count": 0,  # Per §22 Step 1: near-duplicate in Tier 2
             "cache_insert_failed_count": 0,
+            # Proactive prefetch diagnostics
+            "prefetch_trigger": "none",             # "proactive" | "cold_start" | "none"
+            "prefetch_predictions_generated": 0,    # How many prediction vectors generated
+            "prefetch_anchor_id": None,             # Which anchor produced predictions
         }
 
         dynamic_stats_before = self.local_vdb.get_dynamic_stats()
@@ -484,6 +488,26 @@ class HybridRouter:
                 k,
             )
 
+        # ═══════════════════════════════════════════════════════════════════════
+        # PROACTIVE PREFETCH: predict + prefetch on EVERY query, independent of gate.
+        # Per Point 13 fix: ensures Tier 2 is constantly refreshed with predicted
+        # vectors. Runs in background via _prefetch_executor — does not block
+        # current query latency. Only for full_hybrid (NOT reactive_cache, which
+        # remains the clean control with zero prefetch).
+        # ═══════════════════════════════════════════════════════════════════════
+        if self.prefetch_enabled and self.routing_mode == "full_hybrid":
+            result["prefetch_trigger"] = "proactive"
+            _pf_anchor_id, _pf_predictions = self._predict(
+                query_vector, query_id, query_text,
+                cluster_id, prediction_match,
+            )
+            result["prefetch_anchor_id"] = _pf_anchor_id
+            result["prefetch_predictions_generated"] = len(_pf_predictions)
+            self._prefetch_executor.submit(
+                self._prefetch,
+                query_vector, _pf_anchor_id, _pf_predictions, cluster_id,
+            )
+
 # Check if best result meets confidence threshold
         if all_local_results:
             best_local_distance = float(all_local_results[0]["score"])
@@ -550,91 +574,13 @@ class HybridRouter:
         calibration_phase = self._get_calibration_phase()
         shadow_probe = self._should_shadow_probe()
 
-        # ── COLD PHASE (Q1-Q5): Force cloud, calibrate gate ──────────────────
-        if calibration_phase == "cold":
-            logger.info(
-                f"[COLD-CALIBRATION] q={self.query_count} "
-                f"forcing cloud for calibration (local_sim={best_local_similarity:.3f})"
-            )
-            # Serve cloud directly, feed gate with local-vs-cloud comparison
-            try:
-                cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
-                    query_vector, k
-                )
-            except Exception as e:
-                logger.warning(f"[COLD-CALIBRATION] Cloud search failed: {e}")
-                cloud_ids, cloud_scores, cloud_latency_ms = [], [], 0.0
+        # ── NO FORCED COLD START: Gate handles Q1-Q5 naturally. ─────────
+        # Per proactive prefetch redesign: cold-start forced cloud removed.
+        # On Q1-Q5, Tier 2 is empty and Tier 1 has k-means centroids only,
+        # so local quality is poor → gate signal low → gate rejects → cloud
+        # fallback naturally. Reactive cache + gate calibration still happen
+        # via the cloud-fallback path below. Same outcome, no forced override.
 
-            total_time = (time.time() - start_time) * 1000
-
-            # Calibrate gate threshold with cloud ground truth
-            if cloud_scores:
-                self._update_adaptive_threshold(float(cloud_scores[0]))
-
-            # Feed gate.record_outcome() with local-vs-cloud comparison
-            if all_local_results and cloud_ids:
-                cloud_id_set = set(str(cid) for cid in (cloud_ids or [])[:5])
-                local_top_id = str(all_local_results[0]["id"]) if all_local_results else ""
-                was_relevant = local_top_id in cloud_id_set
-                self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
-
-            # Cache cloud results to Tier 2 (reactive loop)
-            if cloud_ids and cloud_scores:
-                cache_ids = []
-                cache_scores = []
-                local_id_set = set(str(r["id"]) for r in all_local_results)
-                for doc_id, score in zip(cloud_ids, cloud_scores):
-                    if str(doc_id) not in local_id_set:
-                        cache_ids.append(doc_id)
-                        cache_scores.append(float(score))
-                if cache_ids:
-                    cache_diag = self._cache_neighborhood_to_tier2(
-                        cache_ids[:5], cache_scores[:5],
-                        query_vector, cluster_id,
-                        bypass_neighborhood=True,
-                        source_anchor_id=matching_anchor_id,  # Per V3: tag reactive cache with source anchor
-                    )
-                    result.update(cache_diag)
-                    result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
-
-            # Serve cloud results to user
-            result_ids = [str(cid) for cid in (cloud_ids or [])]
-            result_scores = [float(s) for s in (cloud_scores or [])]
-
-            result.update({
-                "ids": result_ids,
-                "scores": result_scores,
-                "source": "tier3_cloud",
-                "latency_ms": total_time,
-                "tier3_latency_ms": cloud_latency_ms,
-                "confidence": cloud_scores[0] if cloud_scores else 0.0,
-                "calibration_phase": "cold",
-                "calibration_served_cloud": True,
-                "gate_signal": gate_signal,
-            })
-
-            if self.metrics:
-                self.metrics.record_query(
-                    source="tier3_cloud",
-                    latency_ms=cloud_latency_ms if cloud_latency_ms else total_time,
-                    prefetch_fetched=0,
-                    prefetch_skipped=0,
-                )
-
-            # Per §22 Step 5: predict + prefetch even during cold start
-            if self.prefetch_enabled:
-                anchor_id, predictions = self._predict(
-                    query_vector, query_id, query_text,
-                    cluster_id, prediction_match,
-                )
-                self._prefetch_executor.submit(
-                    self._prefetch,
-                    query_vector, anchor_id, predictions, cluster_id,
-                )
-
-            return self._finalize_result(result)
-
-        # ── WARMUP/STEADY: Gate decision with shadow-probe calibration ────────
         if should_serve_locally:
             # Gate passed — serve local, but shadow-probe cloud periodically
             best_result = all_local_results[0]
@@ -724,16 +670,7 @@ class HybridRouter:
                 )
                 result["broadcast_local_signal"] = local_signal_diag
 
-            # Per §22 Step 5: predict (fast, local) then prefetch (slow, background)
-            if self.prefetch_enabled:
-                anchor_id, predictions = self._predict(
-                    query_vector, query_id, query_text,
-                    cluster_id, prediction_match,
-                )
-                self._prefetch_executor.submit(
-                    self._prefetch,
-                    query_vector, anchor_id, predictions, cluster_id,
-                )
+            # Proactive prefetch already ran pre-gate — no duplicate prefetch here.
 
             return self._finalize_result(result)
 
@@ -824,16 +761,7 @@ class HybridRouter:
                 result.update(cache_diagnostics)
                 result["cached_to_tier2"] = cache_diagnostics["cache_admitted_count"]
 
-            # Per §22 Step 5: predict (fast, local) then prefetch (slow, background)
-            if self.prefetch_enabled:
-                anchor_id, predictions = self._predict(
-                    query_vector, query_id, query_text,
-                    cluster_id, prediction_match,
-                )
-                self._prefetch_executor.submit(
-                    self._prefetch,
-                    query_vector, anchor_id, predictions, cluster_id,
-                )
+            # Proactive prefetch already ran pre-gate — no duplicate prefetch here.
 
             return self._finalize_result(result)
 
@@ -1297,7 +1225,7 @@ class HybridRouter:
                 f"gate={gate_signal:.3f}, cal={calibration_phase}, shadow={shadow_probe})"
             )
 
-            # Per §22 Step 5: predict (fast, local) then prefetch (slow, background)
+            # Per §22 Step 5: predict + prefetch for parallel_hybrid local-hit path
             if self.prefetch_enabled:
                 anchor_id, predictions = self._predict(
                     query_vector, query_id, query_text,

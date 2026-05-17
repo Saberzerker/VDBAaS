@@ -1138,8 +1138,10 @@ class HybridVDBBenchmark:
             f"Insert failures:      {metrics.get('dynamic_insert_failures_total', 0)}"
         )
 
-        # Speedup
-        cloud_latency = 200
+        # Speedup — use measured cloud latency if available
+        cloud_latency = metrics.get("cloud_avg_latency", metrics.get("tier3_latency", 0))
+        if cloud_latency == 0 or cloud_latency is None:
+            cloud_latency = 200  # Fallback if no cloud queries occurred
         speedup = (
             (cloud_latency / metrics["avg_latency"]) if metrics["avg_latency"] else 0.0
         )
@@ -1147,7 +1149,19 @@ class HybridVDBBenchmark:
         print("\nðŸš€ SPEEDUP:")
         print(f"Cloud-only baseline:  {cloud_latency}ms")
         print(f"Hybrid system:        {metrics['avg_latency']:.1f}ms")
-        print(f"Speedup:              {speedup:.1f}Ã— faster")
+        print(f"Speedup:              {speedup:.1f}x faster")
+
+        # Proactive prefetch diagnostics
+        if self.results.get("queries"):
+            pf_triggers = sum(1 for q in self.results["queries"] if q.get("prefetch_trigger") == "proactive")
+            pf_preds = sum(q.get("prefetch_predictions_generated", 0) for q in self.results["queries"])
+            pf_admitted = sum(q.get("cache_admitted_count", 0) for q in self.results["queries"])
+            pf_evicted = sum(q.get("cache_evicted_count", 0) for q in self.results["queries"])
+            print(f"\nPROACTIVE PREFETCH:")
+            print(f"Prefetch triggers:    {pf_triggers}/{len(self.results['queries'])} queries")
+            print(f"Predictions generated:{pf_preds}")
+            print(f"Docs admitted to T2:  {pf_admitted}")
+            print(f"Docs evicted from T2: {pf_evicted}")
 
         print("\n" + "=" * 70)
 

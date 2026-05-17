@@ -1086,7 +1086,9 @@ class AnchorSystem:
                 decay_factor = lam ** delta_q
                 anchor.strength *= decay_factor
                 anchor.confidence = min(1.0, anchor.strength / 10.0)  # Keep in sync
-                anchor.last_access_query_num = current_query_num
+                # NOTE: Do NOT reset last_access_query_num here.
+                # Only create_anchor() and update_anchor() set it.
+                # Resetting here defeats exponential decay (delta_q always 1).
 
                 # Per Bug #4: prune at 0.05 with Markov cleanup
                 if anchor.strength < DECAY_STRENGTH_FLOOR:

@@ -46,11 +46,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from src.config import (
-    ANCHOR_LEARNING_RATE_BASE,
-ANCHOR_DEATH_FLOOR,
-CENTROID_SHIFT_PENALTY,
-BASE_ABSORPTION_REWARD,
-ANCHOR_SIGNAL_SCALE,
+    ANCHOR_SIGNAL_SCALE,
     PREDICTION_SIMILARITY_THRESHOLD,
     PREFETCH_K,
 )
@@ -69,28 +65,34 @@ DEFAULT_EPSILON = 0.05
 # Default max_radius — will be overridden by configure_from_corpus_shape()
 DEFAULT_MAX_RADIUS = 0.12
 
-# Per co-evolutionary loop: confidence-based decay
-# Non-linear decay: half_life = max(10, confidence * 100)
-# confidence=1.0 → half_life=100 queries (strong, decays slowly)
-# confidence=0.1 → half_life=10 queries (weak, decays fast)
-# decay_factor = 0.5^(delta_q / half_life)
+# ─── Option A: Additive strength + PERMANENT anchors (V2 proven dynamics) ───
+# Strength is additive (unbounded, grows with hits). Confidence mirrors strength
+# for backward compat but is NOT the primary signal.
+# PERMANENT anchors (strength≥90, attempts≥50, hit_rate≥0.40) never decay.
+
+# Per query-count exponential decay (V2 proven)
+DECAY_LAMBDA_WEAK = 0.95       # 5% decay per query gap
+DECAY_LAMBDA_MEDIUM = 0.98     # 2% decay per query gap
+DECAY_LAMBDA_STRONG = 0.995    # 0.5% decay per query gap
+DECAY_LAMBDA_PERMANENT = 1.0   # Permanent anchors never decay
+DECAY_STRENGTH_FLOOR = 0.05    # Prune threshold (Bug #4)
+
+# V2 reinforcement constants (proven)
+ANCHOR_HIT_REWARD = 1.0        # Additive reward on prediction hit
+ANCHOR_MISS_PENALTY = 0.5      # Linear penalty on gate rejection
+ANCHOR_PARENT_CREDIT = 0.5    # Parent gets half the reward
+
+# Broadcast signal scale (supplementary, not primary)
+# Per Option A: broadcast is supplementary. Primary signal is targeted strengthen/weaken.
+BROADCAST_SIGNAL_SCALE = ANCHOR_SIGNAL_SCALE  # From config, typically 0.05
+
+# Centroid update: simple incremental mean (V2 proven, no loss modulation)
+# No centroid shift penalty — V2 had none and it worked.
+# No absorption reward — strength is additive, not EMA.
+
 CONFIDENCE_FLOOR = 0.01       # Absolute minimum confidence (never fully dead)
 CONFIDENCE_EVICT_FLOOR = 0.02 # Evict anchor below this confidence
 CONFIDENCE_INITIAL = 0.5      # Neutral starting confidence
-ALPHA_HIT = 0.1               # EMA learning rate for hits (slow)
-ALPHA_MISS = 0.15             # EMA learning rate for misses (slightly faster, asymmetric)
-
-# Per Step 7: Loss-modulated centroid update parameters (from config)
-ETA_BASE = ANCHOR_LEARNING_RATE_BASE     # η_base — max learning rate
-SHIFT_PENALTY = CENTROID_SHIFT_PENALTY   # score reduction per unit centroid shift
-DEATH_FLOOR = ANCHOR_DEATH_FLOOR         # below → evict entirely
-
-# Legacy constants kept for backward compat (no longer used in core logic)
-DECAY_LAMBDA_WEAK = 0.95
-DECAY_LAMBDA_MEDIUM = 0.98
-DECAY_LAMBDA_STRONG = 0.995
-DECAY_LAMBDA_PERMANENT = 1.0
-DECAY_STRENGTH_FLOOR = 0.05
 
 
 class AnchorType(Enum):
@@ -444,124 +446,56 @@ class AnchorSystem:
     def update_anchor(self, anchor_id: int, query_vector: np.ndarray) -> None:
         """Absorb a query vector into an anchor's semantic basin.
 
-        Per Step 7: Loss-modulated centroid update replaces 1/n incremental mean.
-        
-        Algorithm:
-          1. prediction_error = cosine_distance(anchor.centroid, query_vector)
-          2. η = η_base × prediction_error × (1 - anchor.confidence)
-          3. old_centroid = anchor.centroid.copy()
-          4. anchor.centroid += η × (query_vector - anchor.centroid)
-          5. anchor.centroid = normalize(anchor.centroid)  # unit sphere
-          6. centroid_shift = cosine_distance(old_centroid, anchor.centroid)
-7. anchor.confidence -= effective_penalty × centroid_shift
-          8. if anchor.confidence < ANCHOR_DEATH_FLOOR:
-                remove anchor entirely (no DORMANT state)
-        
-        Why NOT bandit: three violated assumptions fixed — see Design Decisions Q7.
-        This is online gradient descent with geometric loss.
+        Per Option A: Reverted to V2's simple incremental mean (no loss modulation,
+        no centroid shift penalty, no absorption reward). V2's simple approach
+        produced nDCG@5=0.627 on QReCC vs V5's 0.538.
 
-        Based on: Online convex optimization [Zinkevich, 2003];
-        HAKES decoupled update [arXiv 2505.12524].
+        Algorithm (V2 proven):
+          anchor.n += 1
+          anchor.centroid = ((n-1)/n) * old_centroid + (1/n) * query_vector
+          anchor.radius = max(anchor.radius, cosine_dist(query_vector, anchor.centroid))
+
+        Based on: Incremental mean (numerically stable, no death spiral).
         """
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
-        
+
         old_n = anchor.n
         anchor.n = old_n + 1
 
-        # ─── Step 7: Loss-modulated centroid update ───
-        # η = η_base × prediction_error × (1 - confidence)
-        # prediction_error: how far this query is from current centroid
-        # (1 - confidence): established anchors move less
-        prediction_error = self._cosine_distance(query_vector, anchor.centroid)
-        
-        # Guard: prediction_error ∈ [0, 2] for unit vectors, typically [0, 0.5]
-        eta = ETA_BASE * prediction_error * (1.0 - anchor.confidence)
-        
-        # Store old centroid for shift measurement
-        old_centroid = anchor.centroid.copy()
-        
-        # Gradient step: move centroid toward query by η fraction
-        # anchor.centroid = (1-η) * old + η * query = old + η * (query - old)
-        anchor.centroid = anchor.centroid + eta * (query_vector - anchor.centroid)
-        
+        # ─── V2: Simple incremental mean (no loss modulation) ───
+        # c_new = ((n-1)/n) * c_old + (1/n) * v_new
+        anchor.centroid = (
+            (old_n / anchor.n) * anchor.centroid + (1.0 / anchor.n) * query_vector
+        )
+
         # Re-normalize centroid to unit sphere (E5 vectors are normalized)
         norm = np.linalg.norm(anchor.centroid)
         if norm > 1e-10:
             anchor.centroid = anchor.centroid / norm
-        else:
-            # Degenerate: centroid collapsed to zero — restore old centroid
-            logger.warning(
-                f"[STEP7] Anchor #{anchor_id} centroid collapsed to zero, restoring"
-            )
-            anchor.centroid = old_centroid
-
-        # ─── Step 7: Centroid shift penalty (scaled by 1/sqrt(n)) ───
-        # Score (confidence) decreases proportional to how much centroid moved.
-        # Prevents ghost anchors that drift without consequence.
-        # Per B3: scale by 1/sqrt(n) so small anchors (n=2-5) aren't penalized
-        # as harshly. Large anchors (n=50+) get full penalty.
-        # n=1 → 1.0x, n=4 → 0.5x, n=16 → 0.25x, n=100 → 0.1x
-        centroid_shift = self._cosine_distance(old_centroid, anchor.centroid)
-        n_scale = 1.0 / max(1.0, np.sqrt(anchor.n))
-        effective_penalty = SHIFT_PENALTY * n_scale
-        
-        old_confidence = anchor.confidence
-        anchor.confidence -= effective_penalty * centroid_shift
-        
-        # ─── Absorption reward (V5: adaptive diminishing returns) ───
-        # Per V5 design: reward diminishes as anchor matures.
-        # First absorption = most informative. Later ones = routine.
-        # reward = (1 - pred_err) × BASE / (1 + log(1 + n_absorptions))
-        absorption_reward = (1.0 - prediction_error) * BASE_ABSORPTION_REWARD / (1.0 + np.log(1.0 + anchor.n))
-        anchor.confidence += absorption_reward
-        
-        # Floor at CONFIDENCE_FLOOR (0.01) — never fully negative
-        anchor.confidence = max(CONFIDENCE_FLOOR, anchor.confidence)
-        
-        # Keep strength in sync for backward compat
-        anchor.strength = anchor.confidence
-
-        # ─── Death check — evict entirely ───
-        # Per DORMANT removal: no DORMANT state. Confidence below DEATH_FLOOR
-        # means the anchor is evicted entirely. No intermediate zombie state.
-        if anchor.confidence < DEATH_FLOOR:
-            logger.info(
-                f"[ANCHORS] Anchor #{anchor_id} EVICTED "
-                f"(confidence={anchor.confidence:.4f} < floor={DEATH_FLOOR})"
-            )
-            self._evict_anchor(anchor_id)
-            return  # Anchor gone, nothing more to do
 
         # Update radius: max cosine distance from updated centroid
-        # Per mega-anchor fix: radius is diagnostic-only, capped at epsilon.
         dist = self._cosine_distance(query_vector, anchor.centroid)
-        anchor.radius = min(max(anchor.radius, dist), self._epsilon)
-
-        # Per Phase 3: update Markov centroid after absorption
-        self.markov.update_anchor_centroid(anchor_id, anchor.centroid)
+        anchor.radius = max(anchor.radius, dist)
 
         # Per V5 fix: update last_access_query_num so decay uses correct delta_q
         anchor.last_access_query_num = self.global_query_count
+        anchor.last_accessed = time.time()
 
         # Record transition if this is a different anchor from last query
-        # Per co-evolutionary loop: weight by source anchor confidence
         if self._last_anchor_id is not None and self._last_anchor_id != anchor_id:
             if self._last_anchor_id in self.anchors:
-                src_confidence = self.anchors[self._last_anchor_id].confidence
-                self.markov.record_transition(self._last_anchor_id, anchor_id, weight=src_confidence)
+                src_strength = self.anchors[self._last_anchor_id].strength
+                self.markov.record_transition(self._last_anchor_id, anchor_id, weight=src_strength)
         self._last_anchor_id = anchor_id
         self.markov.set_last_anchor(anchor_id)
-        
-        # ─── Step 7: Diagnostics ───
+
+        # ─── Diagnostics ───
         logger.debug(
-            f"[STEP7] Anchor #{anchor_id}: "
-            f"η={eta:.4f} pred_err={prediction_error:.4f} "
-            f"shift={centroid_shift:.4f} "
-            f"conf={old_confidence:.3f}→{anchor.confidence:.3f} "
-            f"type={anchor.anchor_type.value}"
+            f"[ABSORB] Anchor #{anchor_id}: n={anchor.n}, "
+            f"strength={anchor.strength:.1f}, type={anchor.anchor_type.value}"
         )
 
     def belongs_to(
@@ -880,69 +814,64 @@ class AnchorSystem:
     def strengthen_anchor(self, anchor_id: int, reward: float = 1.0):
         """Strengthen anchor after correct prediction.
 
-        Per V5 design: EMA update toward reward value (not hardcoded 1.0).
-        confidence_new = (1 - ALPHA_HIT) * confidence_old + ALPHA_HIT * reward
-        Asymmetric: alpha_hit=0.1 (slow learning on hits).
-        reward ∈ [0, 1]: 1.0 = full hit, 0.5 = partial, etc.
+        Per Option A: Reverted to V2's additive strength model.
+        strength += reward (unbounded, grows with hits).
+        This produces the dynamic range V2 had (0→80+) that V5's EMA
+        compressed to 0.29-0.45, causing the regression.
+
+        Parent propagation: parent gets reward * 0.5 (V2 proven).
         """
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
 
-        old_confidence = anchor.confidence
-        # Per V5 B1: EMA toward reward, not toward 1.0
-        anchor.confidence = (1 - ALPHA_HIT) * anchor.confidence + ALPHA_HIT * reward
-        anchor.confidence = min(1.0, anchor.confidence)  # cap at 1.0
-        anchor.strength = anchor.confidence  # keep in sync for backward compat
+        old_strength = anchor.strength
+        anchor.strength += reward
         anchor.hits += 1
         anchor.last_accessed = time.time()
+        anchor.confidence = min(1.0, anchor.strength / 10.0)  # Map strength→confidence for compat
 
         old_type = anchor.anchor_type
         anchor.anchor_type = self._determine_anchor_type(anchor)
 
-        # Propagate to parent (scaled by parent alpha)
+        # Propagate to parent (V2 proven: parent gets half credit)
         if anchor.parent_id is not None and anchor.parent_id in self.anchors:
             parent = self.anchors[anchor.parent_id]
-            # Parent also uses reward (not hardcoded 1.0)
-            parent.confidence = (1 - ALPHA_HIT) * parent.confidence + ALPHA_HIT * reward
-            parent.confidence = min(1.0, parent.confidence)
-            parent.strength = parent.confidence
+            parent.strength += reward * ANCHOR_PARENT_CREDIT
+            parent.confidence = min(1.0, parent.strength / 10.0)
             parent.anchor_type = self._determine_anchor_type(parent)
 
         logger.info(
             f"[REINFORCE] Anchor #{anchor_id}: "
-            f"confidence {old_confidence:.3f} -> {anchor.confidence:.3f} "
-            f"({old_type.value} -> {anchor.anchor_type.value}) reward={reward:.3f}"
+            f"{old_strength:.1f} -> {anchor.strength:.1f} "
+            f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
     def weaken_anchor(self, anchor_id: int, penalty: float = 0.5):
         """Weaken anchor after incorrect prediction or gate rejection.
 
-        Per V5 design: EMA update toward 0.0, scaled by penalty.
-        confidence_new = (1 - ALPHA_MISS * penalty) * confidence_old
-        penalty=0.5 (default) → moderate decay, penalty=0.1 → light, penalty=1.0 → heavy.
-        Floor at CONFIDENCE_FLOOR=0.01 — anchors never fully die from weakening alone.
+        Per Option A: Reverted to V2's linear subtraction.
+        strength -= penalty (floor at 0).
+        V2 used penalty=0.3 on gate rejection, penalty=0.5 default.
         """
         if anchor_id not in self.anchors:
             return
 
         anchor = self.anchors[anchor_id]
 
-        old_confidence = anchor.confidence
-        # Per V5: penalty scales the decay rate. Higher penalty = more decay.
-        anchor.confidence = (1 - ALPHA_MISS * penalty) * anchor.confidence
-        anchor.confidence = max(CONFIDENCE_FLOOR, anchor.confidence)  # floor at 0.01
-        anchor.strength = anchor.confidence  # keep in sync
+        old_strength = anchor.strength
+        anchor.strength = max(0.0, anchor.strength - penalty)
         anchor.misses += 1
+        anchor.confidence = min(1.0, anchor.strength / 10.0)  # Map strength→confidence for compat
 
         old_type = anchor.anchor_type
         anchor.anchor_type = self._determine_anchor_type(anchor)
 
         logger.debug(
             f"[WEAKEN] Anchor #{anchor_id}: "
-            f"confidence {old_confidence:.3f} -> {anchor.confidence:.3f} "
-            f"({old_type.value} -> {anchor.anchor_type.value}) penalty={penalty:.3f}"
+            f"{old_strength:.1f} -> {anchor.strength:.1f} "
+            f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
     def broadcast_weaken_cloud(
@@ -951,12 +880,14 @@ class AnchorSystem:
         cloud_quality: float,
         exclude_anchor_id: Optional[int] = None,
     ) -> Dict[str, float]:
-        """V5: Broadcast weaken ALL anchors on cloud fallback.
+        """Broadcast weaken ALL anchors on cloud fallback (supplementary signal).
 
-        Per V5 design: 2D loss = distance × confidence × cloud_quality.
-        Close anchors get less loss (they were almost right).
-        Far + high-confidence anchors get the most loss (confidently wrong).
-        Cloud_quality scales the penalty: hard queries (cloud also fails) → less penalty.
+        Per Option A: This is now supplementary, not primary. The primary
+        weaken signal comes from targeted weaken_anchor() on the matching anchor
+        in the router. Broadcast weaken provides gentle exploration signal.
+
+        Loss = (1 - sim) × strength_scale × cloud_quality × BROADCAST_SIGNAL_SCALE / sqrt(n)
+        where strength_scale uses additive strength (not EMA confidence).
 
         Call BEFORE reactive cache addition so new anchor starts fresh.
 
@@ -977,12 +908,12 @@ class AnchorSystem:
             # Diminishing returns: mature anchors change slowly
             maturity_scale = 1.0 / (1.0 + np.log(1.0 + anchor.hits))
 
-            # Per V5: loss = (1 - sim) × conf × cloud_quality × scale / sqrt(n) / maturity
+            # Per Option A: use BROADCAST_SIGNAL_SCALE (supplementary, not primary)
             loss = (
                 (1.0 - sim)
-                * anchor.confidence
+                * anchor.confidence  # Use confidence for broadcast scaling
                 * cloud_quality
-                * ANCHOR_SIGNAL_SCALE
+                * BROADCAST_SIGNAL_SCALE
                 / sqrt_n
                 * maturity_scale
             )
@@ -1003,26 +934,41 @@ class AnchorSystem:
         self,
         query_vector: np.ndarray,
         result_quality: float,
+        matching_anchor_id: Optional[int] = None,
     ) -> Dict[str, float]:
-        """V5: Distribution-relative inverted bell curve on local hit.
+        """V2+V5 hybrid: targeted primary signal + broadcast supplementary.
 
-        Per V5 design: normalize all anchor sims to [0,1], compute median.
-        Anchors above median get positive signal (strengthen).
-        Anchors below median get negative signal (weaken).
-        Shape emerges from the empirical distribution — no fixed thresholds.
+        Per Option A: The matching anchor gets a strong additive reward (V2 proven).
+        All other anchors get a weak distribution-relative signal (V5 supplementary).
+        This preserves V2's high-signal targeted feedback while keeping V5's
+        broadcast for exploration.
 
         Returns dict with {anchor_id: signal_applied} for diagnostics.
         Positive = strengthened, negative = weakened.
         """
-        if len(self.anchors) < 2:
-            return {}  # Need at least 2 anchors for meaningful distribution
+        if len(self.anchors) < 1:
+            return {}
 
         diagnostics = {}
+
+        # ─── Primary: targeted strengthen on matching anchor (V2 proven) ───
+        if matching_anchor_id is not None and matching_anchor_id in self.anchors:
+            self.strengthen_anchor(matching_anchor_id, reward=ANCHOR_HIT_REWARD)
+            diagnostics[str(matching_anchor_id)] = ANCHOR_HIT_REWARD
+
+        # ─── Supplementary: broadcast to all anchors (V5 exploration) ───
+        if len(self.anchors) < 2:
+            return diagnostics  # Need at least 2 for distribution-relative signal
 
         # Compute similarities to all anchors
         sims = {}
         for anchor_id, anchor in self.anchors.items():
+            if anchor_id == matching_anchor_id:
+                continue  # Already strengthened above
             sims[anchor_id] = self._cosine_similarity(query_vector, anchor.centroid)
+
+        if not sims:
+            return diagnostics
 
         sim_values = list(sims.values())
         sim_min = min(sim_values)
@@ -1030,9 +976,9 @@ class AnchorSystem:
 
         # All equidistant → no information → no signal
         if sim_max - sim_min < 1e-6:
-            return {}
+            return diagnostics
 
-        # Normalize to [0, 1]: 0 = farthest, 1 = closest
+        # Normalize to [0, 1]
         normalized = {
             aid: (s - sim_min) / (sim_max - sim_min)
             for aid, s in sims.items()
@@ -1042,7 +988,7 @@ class AnchorSystem:
         sorted_norms = sorted(normalized.values())
         median_norm = sorted_norms[len(sorted_norms) // 2]
 
-        n_anchors = len(self.anchors)
+        n_anchors = len(sims)
         sqrt_n = max(1.0, np.sqrt(n_anchors))
 
         for anchor_id, norm in list(normalized.items()):
@@ -1054,14 +1000,14 @@ class AnchorSystem:
 
             magnitude = (
                 result_quality
-                * ANCHOR_SIGNAL_SCALE
+                * BROADCAST_SIGNAL_SCALE
                 / sqrt_n
                 * maturity_scale
             )
             signal = proximity_signal * magnitude
 
             if abs(signal) < 1e-7:
-                continue  # Skip negligible signals
+                continue
 
             if signal > 0:
                 self.strengthen_anchor(anchor_id, reward=min(signal, 0.2))
@@ -1076,24 +1022,29 @@ class AnchorSystem:
             logger.info(
                 f"[BROADCAST-LOCAL] Local hit: {pos_count} strengthened, "
                 f"{neg_count} weakened, {len(self.anchors) - pos_count - neg_count} neutral "
-                f"(quality={result_quality:.3f})"
+                f"(quality={result_quality:.3f}, matching=#{matching_anchor_id})"
             )
 
         return diagnostics
 
     def _determine_anchor_type(self, anchor: Anchor) -> AnchorType:
-        """Determine anchor type from EMA confidence.
+        """Determine anchor type from attempts and hit-rate (V2 proven).
 
-        Per co-evolutionary loop: confidence-based thresholds replace
-        the old hit-rate + attempts thresholds. Confidence is the primary
-        signal — it already encodes hit/miss history via EMA.
-        
-        Per DORMANT removal: no DORMANT state. Confidence-based classification only.
-        Anchors below DEATH_FLOOR (0.02) are evicted entirely.
+        Per Option A: Reverted to V2's classification. Strength is additive
+        and unbounded, so we use hit-rate + attempts for type classification.
+        PERMANENT anchors (attempts≥50, hit_rate≥0.40) never decay.
         """
-        if anchor.confidence >= 0.50:
+        attempts = anchor.hits + anchor.misses
+        hit_rate = (anchor.hits / attempts) if attempts > 0 else 0.0
+
+        if (
+            attempts >= PERMANENT_ANCHOR_MIN_ATTEMPTS
+            and hit_rate >= PERMANENT_ANCHOR_HIT_RATE
+        ):
+            return AnchorType.PERMANENT
+        if attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate > STRONG_ANCHOR_HIT_RATE:
             return AnchorType.STRONG
-        elif anchor.confidence >= 0.25:
+        elif attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate > MEDIUM_ANCHOR_HIT_RATE:
             return AnchorType.MEDIUM
         else:
             return AnchorType.WEAK
@@ -1103,59 +1054,57 @@ class AnchorSystem:
     # ═══════════════════════════════════════════════════════════
 
     def decay_anchors_by_query_count(self, current_query_num: int) -> int:
-        """
-        Decay ALL anchors using non-linear query-count decay. Thread-safe.
+        """Decay anchors using query-count exponential decay (V2 proven).
 
-        Per co-evolutionary loop: every anchor decays, not just those with misses.
-        Decay rate is proportional to confidence — strong anchors decay slowly,
-        weak anchors decay fast. This prevents immortal zero-miss anchors.
+        Per Option A: Reverted to V2's decay model.
+        - PERMANENT anchors never decay (lambda=1.0)
+        - STRONG anchors decay slowly (lambda=0.995)
+        - MEDIUM anchors decay moderately (lambda=0.98)
+        - WEAK anchors decay fast (lambda=0.95)
+        - Only decay anchors with recent misses (Bug #3 fix)
+        - Prune at DECAY_STRENGTH_FLOOR (0.05)
 
-        half_life = max(10, confidence * 100)
-        decay_factor = 0.5^(delta_q / half_life)
-
-        Evict at confidence < 0.02 (CONFIDENCE_EVICT_FLOOR).
+        Thread-safe.
         """
         to_remove = []
 
         with self.lock:
             for anchor_id, anchor in self.anchors.items():
-                # Per DORMANT/PERMANENT removal: all anchors decay.
-                # No special cases — confidence-based decay handles everything.
+                # Per Bug #3: only decay anchors with recent misses
+                if anchor.misses == 0:
+                    continue  # No misses — don't decay
 
                 delta_q = current_query_num - anchor.last_access_query_num
                 if delta_q <= 0:
                     continue
 
-                # Non-linear decay: half-life proportional to confidence
-                # confidence=1.0 → half_life=100 queries (strong, decays slowly)
-                # confidence=0.1 → half_life=10 queries (weak, decays fast)
-                half_life = max(10, anchor.confidence * 100)
-                decay_factor = 0.5 ** (delta_q / half_life)
+                if anchor.anchor_type == AnchorType.PERMANENT:
+                    continue
+                elif anchor.anchor_type == AnchorType.STRONG:
+                    lam = DECAY_LAMBDA_STRONG
+                elif anchor.anchor_type == AnchorType.MEDIUM:
+                    lam = DECAY_LAMBDA_MEDIUM
+                else:
+                    lam = DECAY_LAMBDA_WEAK
 
-                anchor.confidence *= decay_factor
-                anchor.confidence = max(CONFIDENCE_FLOOR, anchor.confidence)
-                anchor.strength = anchor.confidence  # keep in sync
-                # Per V5 fix: do NOT reset last_access_query_num here.
-                # Resetting makes delta_q always 1, defeating query-count decay.
-                # last_access_query_num is set in create_anchor() and update_anchor().
+                decay_factor = lam ** delta_q
+                anchor.strength *= decay_factor
+                anchor.confidence = min(1.0, anchor.strength / 10.0)  # Keep in sync
+                anchor.last_access_query_num = current_query_num
 
-                # Evict at floor
-                if anchor.confidence < CONFIDENCE_EVICT_FLOOR:
+                # Per Bug #4: prune at 0.05 with Markov cleanup
+                if anchor.strength < DECAY_STRENGTH_FLOOR:
                     to_remove.append(anchor_id)
 
-            # Remove pruned anchors + clean Markov
+            # Per Bug #4: remove pruned anchors + clean Markov
             for aid in to_remove:
                 del self.anchors[aid]
                 self.markov.remove_anchor(aid)
-                logger.debug(
-                    f"[DECAY] Removed Anchor #{aid} "
-                    f"(confidence < {CONFIDENCE_EVICT_FLOOR}, Markov cleaned)"
-                )
 
         if to_remove:
             logger.info(
                 f"[DECAY] Removed {len(to_remove)} decayed anchors "
-                f"(non-linear confidence decay)"
+                f"(query-count exponential decay)"
             )
 
         return len(to_remove)
@@ -1169,11 +1118,11 @@ class AnchorSystem:
     # ═══════════════════════════════════════════════════════════
 
     def get_strong_anchors(self) -> List[Anchor]:
-        """Get all STRONG anchors. Per DORMANT removal: no PERMANENT type."""
+        """Get all STRONG or PERMANENT anchors (V2 proven)."""
         return [
             anchor
             for anchor in self.anchors.values()
-            if anchor.anchor_type == AnchorType.STRONG
+            if anchor.anchor_type in [AnchorType.STRONG, AnchorType.PERMANENT]
         ]
 
     def get_dead_anchor_id(self) -> Optional[int]:
@@ -1234,7 +1183,7 @@ class AnchorSystem:
                 "avg_radius": 0.0,
             }
 
-        type_counts = {"weak": 0, "medium": 0, "strong": 0}
+        type_counts = {"weak": 0, "medium": 0, "strong": 0, "permanent": 0}
         total_hits = 0
         total_predictions = 0
         total_strength = 0.0
@@ -1267,9 +1216,9 @@ class AnchorSystem:
             "max_radius": self._max_radius,
             "prediction_threshold": self._prediction_threshold,
             "markov": self.markov.get_stats(),
-            "step7_eta_base": ETA_BASE,
-            "step7_shift_penalty": SHIFT_PENALTY,
-            "step7_death_floor": DEATH_FLOOR,
+            "option_a_hit_reward": ANCHOR_HIT_REWARD,
+            "option_a_miss_penalty": ANCHOR_MISS_PENALTY,
+            "option_a_parent_credit": ANCHOR_PARENT_CREDIT,
         }
 
     def get_anchor_graph(self) -> Dict:

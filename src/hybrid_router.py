@@ -372,24 +372,23 @@ class HybridRouter:
 
         if prediction_match:
             pred_id, source_anchor_id, similarity = prediction_match
-            # Diagnostic only — do NOT strengthen anchor on prediction match.
-            # Per B1b: the 0.85 cosine threshold created a death spiral —
-            # E5 within-topic similarity is 0.70-0.82, so predictions
-            # almost never matched. Anchor confidence is updated via
-            # absorption and gate feedback, not prediction matching.
+            # Per Option A: RE-ENABLE targeted strengthen on prediction hit (V2 proven).
+            # V2 had strengthen_anchor(reward=1.0) here and scored 0.627 nDCG@5.
+            # V5 disabled this (diagnostic only) and regressed to 0.538.
+            self.anchor_system.strengthen_anchor(source_anchor_id, reward=1.0)
             if self.metrics:
                 self.metrics.log_prediction_hit()
             result["prediction_hit"] = True
             result["source_anchor_id"] = source_anchor_id
             result["prediction_similarity"] = similarity
             logger.info(
-                f"[ROUTER] PREDICTION HIT (diagnostic) Anchor #{source_anchor_id} "
+                f"[ROUTER] 🎯 PREDICTION HIT! Anchor #{source_anchor_id} "
                 f"(sim={similarity:.3f})"
             )
         else:
             result["prediction_hit"] = False
 
-        # Per B1b: expire predictions but do NOT weaken anchors.
+        # Per Option A: expire predictions but do NOT weaken anchors.
         # Prediction expiry is not a signal that the anchor is bad —
         # it just means no query matched that prediction vector.
         expired_anchor_ids = self.anchor_system.expire_predictions(self.query_count)
@@ -715,12 +714,13 @@ class HybridRouter:
             )
             logger.info(f"[ROUTER] Dynamic space: {result['dynamic_fill_rate']}")
 
-            # ─── V5: Broadcast local signal to ALL anchors ───
-            # Per V5 A3: distribution-relative inverted bell curve.
-            # Strengthen nearby anchors, weaken distant ones.
+            # ─── Option A: Broadcast local signal to ALL anchors ───
+            # Per Option A: targeted primary signal on matching anchor (V2 proven)
+            # + supplementary broadcast to other anchors (V5 exploration).
             if len(self.anchor_system.anchors) > 0:
                 local_signal_diag = self.anchor_system.broadcast_local_signal(
                     query_vector, result_quality=best_local_similarity,
+                    matching_anchor_id=matching_anchor_id,
                 )
                 result["broadcast_local_signal"] = local_signal_diag
 
@@ -747,10 +747,14 @@ class HybridRouter:
         )
 
         # Per V5 design: broadcast weaken ALL anchors on cloud fallback.
-        # 2D loss: (1-sim) × confidence × cloud_quality. Called BEFORE reactive cache.
-        # No per-anchor weakening — the broadcast handles everything.
+        # Per Option A: broadcast is supplementary. Primary signal is targeted weaken
+        # on the matching anchor (V2 proven: penalty=0.3 on gate rejection).
 
         logger.info("[ROUTER] ☁️ TIER 3 fallback (cloud, gate rejected local)")
+
+        # Per Option A: targeted weaken on matching anchor (V2 proven)
+        if matching_anchor_id is not None:
+            self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
 
         try:
             cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
@@ -1115,7 +1119,7 @@ class HybridRouter:
                 self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
 
             # ─── V5: Broadcast weaken ALL anchors on cloud fallback ───
-            # Per V5 design: loss = (1-sim) × confidence × cloud_quality × scale
+            # Per Option A: broadcast is supplementary. Primary signal is targeted weaken.
             cloud_quality = float(cloud_scores[0]) if cloud_scores else 0.0
             if cloud_quality > 0 and len(self.anchor_system.anchors) > 0:
                 weaken_diag = self.anchor_system.broadcast_weaken_cloud(
@@ -1123,6 +1127,10 @@ class HybridRouter:
                     exclude_anchor_id=None,
                 )
                 result["broadcast_weaken"] = weaken_diag
+
+            # Per Option A: targeted weaken on matching anchor (V2 proven)
+            if matching_anchor_id is not None:
+                self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
 
             # Cache cloud results to Tier 2 (reactive loop)
             if cloud_ids and cloud_scores:
@@ -1197,12 +1205,13 @@ class HybridRouter:
         # adaptive threshold calibrated.
 
         if can_serve_locally:
-            # ─── V5: Broadcast local signal to ALL anchors ───
-            # Per V5 A3: distribution-relative inverted bell curve.
-            # Strengthen nearby anchors, weaken distant ones.
+            # ─── Option A: Broadcast local signal to ALL anchors ───
+            # Per Option A: targeted primary signal on matching anchor (V2 proven)
+            # + supplementary broadcast to other anchors (V5 exploration).
             if len(self.anchor_system.anchors) > 0:
                 local_signal_diag = self.anchor_system.broadcast_local_signal(
                     query_vector, result_quality=best_local_similarity,
+                    matching_anchor_id=matching_anchor_id,
                 )
                 result["broadcast_local_signal"] = local_signal_diag
 
@@ -1334,7 +1343,7 @@ class HybridRouter:
             self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
 
         # ─── V5: Broadcast weaken ALL anchors on cloud fallback ───
-        # Per V5 design: loss = (1-sim) × confidence × cloud_quality × scale
+        # Per Option A: broadcast is supplementary. Primary signal is targeted weaken.
         cloud_quality = float(cloud_scores[0]) if cloud_scores else 0.0
         if cloud_quality > 0 and len(self.anchor_system.anchors) > 0:
             weaken_diag = self.anchor_system.broadcast_weaken_cloud(
@@ -1342,6 +1351,10 @@ class HybridRouter:
                 exclude_anchor_id=None,
             )
             result["broadcast_weaken"] = weaken_diag
+
+        # Per Option A: targeted weaken on matching anchor (V2 proven)
+        if matching_anchor_id is not None:
+            self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
 
         local_overlap = 0
         for cid in cloud_ids or []:

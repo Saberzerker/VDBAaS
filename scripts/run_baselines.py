@@ -360,17 +360,30 @@ SYSTEM_MODEL = "intfloat/e5-base-v2"
 
 
 def discover_workloads() -> Dict[str, Path]:
-    """Find all workloads with corpus.jsonl + session_manifest.jsonl."""
+    """Find all workloads with corpus.jsonl + any manifest."""
     workloads = {}
-    for wf in WORKLOADS_DIR.rglob("session_manifest.jsonl"):
-        workload_dir = wf.parent
-        corpus_path = workload_dir / "corpus.jsonl"
-        if corpus_path.exists():
-            # Create a workload key from relative path
+    for corpus_path in WORKLOADS_DIR.rglob("corpus.jsonl"):
+        workload_dir = corpus_path.parent
+        manifest = None
+        for name in ("session_manifest.jsonl", "queries_manifest.jsonl"):
+            candidate = workload_dir / name
+            if candidate.exists():
+                manifest = candidate
+                break
+        if manifest:
             rel = workload_dir.relative_to(WORKLOADS_DIR)
             key = str(rel).replace("\\", "/")
             workloads[key] = workload_dir
     return workloads
+
+
+def find_manifest(workload_dir: Path) -> Path:
+    """Find the manifest file in a workload directory."""
+    for name in ("session_manifest.jsonl", "queries_manifest.jsonl"):
+        candidate = workload_dir / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"No manifest found in {workload_dir}")
 
 
 def run_single(method: str, workload_key: str, workload_dir: Path,
@@ -378,7 +391,7 @@ def run_single(method: str, workload_key: str, workload_dir: Path,
     """Run a single baseline method on a single workload."""
     # Load data
     doc_ids, doc_texts = load_corpus(workload_dir)
-    manifest = workload_dir / "session_manifest.jsonl"
+    manifest = find_manifest(workload_dir)
     query_ids, query_texts, expected_ids_list, metadata = load_queries(manifest)
 
     # Filter out queries with no ground truth for eval

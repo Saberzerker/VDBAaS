@@ -316,6 +316,10 @@ class HybridRouter:
         # Per query-count exponential decay: apply decay every query
         self.anchor_system.decay_anchors_by_query_count(self.query_count)
 
+        # Per B0-B3 diagnostics: log anchor state every 10 queries for measurement
+        if self.query_count % 10 == 0:
+            self.anchor_system.log_anchor_diagnostics(self.query_count)
+
         if VERBOSE:
             print(f"\n{'=' * 70}")
             print(f"[QUERY #{self.query_count}] {query_id}")
@@ -368,20 +372,26 @@ class HybridRouter:
 
         if prediction_match:
             pred_id, source_anchor_id, similarity = prediction_match
-            # ðŸŽ¯ REINFORCE
-            self.anchor_system.strengthen_anchor(source_anchor_id, reward=1.0)
+            # Diagnostic only — do NOT strengthen anchor on prediction match.
+            # Per B1b: the 0.85 cosine threshold created a death spiral —
+            # E5 within-topic similarity is 0.70-0.82, so predictions
+            # almost never matched. Anchor confidence is updated via
+            # absorption and gate feedback, not prediction matching.
             if self.metrics:
                 self.metrics.log_prediction_hit()
             result["prediction_hit"] = True
             result["source_anchor_id"] = source_anchor_id
             result["prediction_similarity"] = similarity
             logger.info(
-                f"[ROUTER] ðŸŽ¯ PREDICTION HIT! Anchor #{source_anchor_id} "
+                f"[ROUTER] PREDICTION HIT (diagnostic) Anchor #{source_anchor_id} "
                 f"(sim={similarity:.3f})"
             )
         else:
             result["prediction_hit"] = False
 
+        # Per B1b: expire predictions but do NOT weaken anchors.
+        # Prediction expiry is not a signal that the anchor is bad —
+        # it just means no query matched that prediction vector.
         expired_anchor_ids = self.anchor_system.expire_predictions(self.query_count)
         if self.metrics:
             for _ in expired_anchor_ids:
@@ -583,6 +593,7 @@ class HybridRouter:
                         cache_ids[:5], cache_scores[:5],
                         query_vector, cluster_id,
                         bypass_neighborhood=True,
+                        source_anchor_id=matching_anchor_id,  # Per V3: tag reactive cache with source anchor
                     )
                     result.update(cache_diag)
                     result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
@@ -704,6 +715,15 @@ class HybridRouter:
             )
             logger.info(f"[ROUTER] Dynamic space: {result['dynamic_fill_rate']}")
 
+            # ─── V5: Broadcast local signal to ALL anchors ───
+            # Per V5 A3: distribution-relative inverted bell curve.
+            # Strengthen nearby anchors, weaken distant ones.
+            if len(self.anchor_system.anchors) > 0:
+                local_signal_diag = self.anchor_system.broadcast_local_signal(
+                    query_vector, result_quality=best_local_similarity,
+                )
+                result["broadcast_local_signal"] = local_signal_diag
+
             # Per §22 Step 5: predict (fast, local) then prefetch (slow, background)
             if self.prefetch_enabled:
                 anchor_id, predictions = self._predict(
@@ -726,23 +746,13 @@ class HybridRouter:
             f"gate={gate_signal:.3f} < threshold={gate_diagnostics.get('threshold', 0.0):.3f})"
         )
 
-        # Per co-evolutionary loop: gate rejection weakens the anchor whose basin
-        # produced the bad local results. Phase guard: query_count > 20.
-        if self.query_count > 20 and all_local_results:
-            for aid, anch in self.anchor_system.anchors.items():
-                if self.anchor_system.belongs_to(query_vector, aid):
-                    self.anchor_system.weaken_anchor(aid, penalty=0.3)
-                    logger.debug(
-                        f"[GATE-FEEDBACK] gate reject: "
-                        f"weakened anchor #{aid} (gate={gate_signal:.3f} "
-                        f"< threshold={gate_diagnostics.get('threshold', 0.0):.3f})"
-                    )
-                    break
+        # Per V5 design: broadcast weaken ALL anchors on cloud fallback.
+        # 2D loss: (1-sim) × confidence × cloud_quality. Called BEFORE reactive cache.
+        # No per-anchor weakening — the broadcast handles everything.
 
         logger.info("[ROUTER] ☁️ TIER 3 fallback (cloud, gate rejected local)")
 
         try:
-            tier3_start = time.time()
             cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
                 query_vector, k
             )
@@ -750,6 +760,18 @@ class HybridRouter:
             # Per anchor policy / adaptive threshold calibration
             if cloud_scores:
                 self._update_adaptive_threshold(float(cloud_scores[0]))
+
+            # ─── V5: Broadcast weaken ALL anchors before reactive cache ───
+            # Per V5 design: loss = (1-sim) × confidence × cloud_quality × scale
+            # Cloud quality = best cloud similarity (0 if no results).
+            # Close+confident anchors get moderate loss. Far+confident get most loss.
+            cloud_quality = float(cloud_scores[0]) if cloud_scores else 0.0
+            if cloud_quality > 0 and len(self.anchor_system.anchors) > 0:
+                weaken_diag = self.anchor_system.broadcast_weaken_cloud(
+                    query_vector, cloud_quality,
+                    exclude_anchor_id=None,  # All anchors weakened before reactive addition
+                )
+                result["broadcast_weaken"] = weaken_diag
 
             # Feed gate.record_outcome() with local-vs-cloud comparison
             if all_local_results and cloud_ids:
@@ -793,6 +815,7 @@ class HybridRouter:
                 cache_diagnostics = self._cache_neighborhood_to_tier2(
                     cloud_ids[:3], cloud_scores[:3], query_vector, cluster_id,
                     bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
+                    source_anchor_id=matching_anchor_id,
                 )
                 result.update(cache_diagnostics)
                 result["cached_to_tier2"] = cache_diagnostics["cache_admitted_count"]
@@ -908,6 +931,7 @@ class HybridRouter:
                     cache_diag = self._cache_neighborhood_to_tier2(
                         ws_ids, ws_scores, query_vector, cluster_id,
                         bypass_neighborhood=True,  # Per Bug 5: warm-seed bypasses neighborhood
+                        source_anchor_id=None,  # Warm-seed runs before anchor matching — no anchor yet
                     )
                     warm_seeded_count = cache_diag.get("cache_admitted_count", 0)
                     result["warm_seeded"] = warm_seeded_count
@@ -1006,11 +1030,9 @@ class HybridRouter:
         calibration_phase = self._get_calibration_phase()
         shadow_probe = self._should_shadow_probe()
 
-        # Diagnostic logging — matching_anchor_id already computed above for Step 4
-        # Per co-evolutionary loop: gate rejection weakens the anchor whose basin
-        # produced the bad local results. Phase guard: query_count > 20.
-        if not can_serve_locally and matching_anchor_id is not None and self.query_count > 20:
-            self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
+# Diagnostic logging — matching_anchor_id already computed above for Step 4
+        # Per V5 design: broadcast weaken handled after cloud retrieval below.
+        # Old per-anchor weaken removed — broadcast handles everything.
 
         logger.info(
             f"[DIAG] q={self.query_count} cal_phase={calibration_phase} "
@@ -1092,6 +1114,16 @@ class HybridRouter:
                 was_relevant = local_top_id in cloud_id_set
                 self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
 
+            # ─── V5: Broadcast weaken ALL anchors on cloud fallback ───
+            # Per V5 design: loss = (1-sim) × confidence × cloud_quality × scale
+            cloud_quality = float(cloud_scores[0]) if cloud_scores else 0.0
+            if cloud_quality > 0 and len(self.anchor_system.anchors) > 0:
+                weaken_diag = self.anchor_system.broadcast_weaken_cloud(
+                    query_vector, cloud_quality,
+                    exclude_anchor_id=None,
+                )
+                result["broadcast_weaken"] = weaken_diag
+
             # Cache cloud results to Tier 2 (reactive loop)
             if cloud_ids and cloud_scores:
                 cache_ids = []
@@ -1105,6 +1137,7 @@ class HybridRouter:
                         cache_ids[:5], cache_scores[:5],
                         query_vector, cluster_id,
                         bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
+                        source_anchor_id=matching_anchor_id,
                     )
                     result.update(cache_diag)
                     result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
@@ -1164,6 +1197,15 @@ class HybridRouter:
         # adaptive threshold calibrated.
 
         if can_serve_locally:
+            # ─── V5: Broadcast local signal to ALL anchors ───
+            # Per V5 A3: distribution-relative inverted bell curve.
+            # Strengthen nearby anchors, weaken distant ones.
+            if len(self.anchor_system.anchors) > 0:
+                local_signal_diag = self.anchor_system.broadcast_local_signal(
+                    query_vector, result_quality=best_local_similarity,
+                )
+                result["broadcast_local_signal"] = local_signal_diag
+
             # Per Phase 5.7: If this is a shadow-probe query, DON'T cancel cloud.
             # Let it complete in background, then compare local-vs-cloud and
             # feed record_outcome(). The user sees local results immediately.
@@ -1291,6 +1333,16 @@ class HybridRouter:
             was_relevant = local_top_id in cloud_id_set
             self._hybrid_gate.record_outcome(gate_signal, was_relevant, matching_anchor_id)
 
+        # ─── V5: Broadcast weaken ALL anchors on cloud fallback ───
+        # Per V5 design: loss = (1-sim) × confidence × cloud_quality × scale
+        cloud_quality = float(cloud_scores[0]) if cloud_scores else 0.0
+        if cloud_quality > 0 and len(self.anchor_system.anchors) > 0:
+            weaken_diag = self.anchor_system.broadcast_weaken_cloud(
+                query_vector, cloud_quality,
+                exclude_anchor_id=None,
+            )
+            result["broadcast_weaken"] = weaken_diag
+
         local_overlap = 0
         for cid in cloud_ids or []:
             if str(cid) in local_id_set:
@@ -1346,6 +1398,7 @@ class HybridRouter:
                     query_vector,
                     cluster_id,
                     bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
+                    source_anchor_id=matching_anchor_id,
                 )
                 result.update(cache_diag)
                 result["cached_to_tier2"] = cache_diag["cache_admitted_count"]
@@ -1582,6 +1635,7 @@ class HybridRouter:
         cluster_id: int,
         *,
         bypass_neighborhood: bool = True,  # Per Bug 5 fix: reactive cache bypasses neighborhood check
+        source_anchor_id: Optional[int] = None,  # Per V3: tag reactive cache with source anchor
     ) -> Dict[str, int]:
         """
         Cache semantic neighborhood to TIER 2 (dynamic space).
@@ -1660,6 +1714,7 @@ class HybridRouter:
                             "cluster_id": cluster_id,
                             "score": score,
                             "weight": 2.0,
+                            "anchor_id": source_anchor_id,
                         },
                         neighborhood_threshold=effective_threshold,
                     )
@@ -1909,6 +1964,8 @@ class HybridRouter:
                 self.metrics.log_prefetch_hit()
 
         return fetched, skipped
+
+
 
     def get_stats(self) -> Dict:
         """Get comprehensive router statistics."""

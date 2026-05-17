@@ -63,6 +63,14 @@ def load_corpus(workload_dir: Path) -> Tuple[List[str], List[str]]:
     return doc_ids, texts
 
 
+def find_manifest(workload_dir: Path) -> Path:
+    for name in ("session_manifest.jsonl", "queries_manifest.jsonl"):
+        candidate = workload_dir / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"No manifest in {workload_dir}")
+
+
 def load_queries(manifest_path: Path):
     query_ids, query_texts, expected_ids_list, metadata_list = [], [], [], []
     with open(manifest_path, "r", encoding="utf-8") as f:
@@ -254,7 +262,7 @@ def run_simulation(method: str, workload_dir: Path, top_k: int = 5):
     import faiss
 
     doc_ids, doc_texts = load_corpus(workload_dir)
-    manifest = workload_dir / "session_manifest.jsonl"
+    manifest = find_manifest(workload_dir)
     query_ids, query_texts, expected_ids_list, metadata = load_queries(manifest)
 
     # Load corpus embeddings
@@ -386,9 +394,15 @@ def save_results(results, output_dir, method, workload_name):
 
 def discover_workloads():
     workloads = {}
-    for wf in WORKLOADS_DIR.rglob("session_manifest.jsonl"):
-        wdir = wf.parent
-        if (wdir / "corpus.jsonl").exists():
+    for corpus_path in WORKLOADS_DIR.rglob("corpus.jsonl"):
+        wdir = corpus_path.parent
+        manifest = None
+        for name in ("session_manifest.jsonl", "queries_manifest.jsonl"):
+            candidate = wdir / name
+            if candidate.exists():
+                manifest = candidate
+                break
+        if manifest:
             key = str(wdir.relative_to(WORKLOADS_DIR)).replace("\\", "/")
             workloads[key] = wdir
     return workloads

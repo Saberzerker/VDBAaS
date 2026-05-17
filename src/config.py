@@ -220,35 +220,12 @@ class Config:
     NOISE_SCALE_STEADY = 0.05  # Low noise, exploit known paths
 
     # ═══════════════════════════════════════════════════════════
-    # ANCHOR SYSTEM (STAR RATING SYSTEM!)
+    # ANCHOR SYSTEM (V5: Retrieval-driven reinforcement)
     # ═══════════════════════════════════════════════════════════
 
-    # Anchor type thresholds (strength levels)
-    ANCHOR_WEAK_THRESHOLD = 0.0  # ⭐ (0-25 strength)
-    ANCHOR_MEDIUM_THRESHOLD = 25.0  # ⭐⭐⭐ (25-60 strength)
-    ANCHOR_STRONG_THRESHOLD = 60.0  # ⭐⭐⭐⭐⭐ (60-90 strength)
-    ANCHOR_PERMANENT_THRESHOLD = 90.0  # ⭐⭐⭐⭐⭐⭐⭐⭐⭐⭐ (90+ strength)
-
-    # Reinforcement parameters
-    ANCHOR_HIT_REWARD = 1.0  # Strength increase on correct prediction
-    ANCHOR_MISS_PENALTY = 0.5  # Strength decrease on wrong prediction
-    ANCHOR_PARENT_CREDIT = 0.5  # Credit to parent anchor (50%)
-    ANCHOR_CHILD_BOOST = 0.3  # Priority boost to children
-
-    # Decay rates (per hour of idle time)
-    ANCHOR_DECAY_WEAK = 0.5  # Weak anchors decay 50%/hour
-    ANCHOR_DECAY_MEDIUM = 0.2  # Medium anchors decay 20%/hour
-    ANCHOR_DECAY_STRONG = 0.1  # Strong anchors decay 10%/hour
-    ANCHOR_DECAY_PERMANENT = 0.0  # Permanent anchors NEVER decay
-
-    # Eviction timeouts (idle time before removal)
-    ANCHOR_EVICT_WEAK_SECONDS = 3600  # 1 hour idle
-    ANCHOR_EVICT_MEDIUM_SECONDS = 21600  # 6 hours idle
-    ANCHOR_EVICT_STRONG_SECONDS = 86400  # 24 hours idle
-    # Permanent anchors are NEVER evicted
-
-    # Minimum strength before eviction
-    ANCHOR_MIN_STRENGTH = 0.1
+    # V5 retrieval-driven signal scaling
+    ANCHOR_SIGNAL_SCALE = 0.05       # Scaling for strengthen/weaken signals
+    BASE_ABSORPTION_REWARD = 0.05    # Scaling for adaptive absorption reward
 
     # ═══════════════════════════════════════════════════════════
     # STEP 7: LOSS-MODULATED CENTROID UPDATES
@@ -265,7 +242,6 @@ class Config:
 
     ANCHOR_LEARNING_RATE_BASE = 0.1       # η_base — max learning rate per update
     CENTROID_SHIFT_PENALTY = 0.1          # score reduction per unit centroid shift
-    ANCHOR_PARTICIPATION_FLOOR = 0.15     # confidence below → DORMANT
     ANCHOR_DEATH_FLOOR = 0.02             # confidence below → evict entirely
 
     # ═══════════════════════════════════════════════════════════
@@ -398,27 +374,12 @@ NOISE_SCALE_COLD = config.NOISE_SCALE_COLD
 NOISE_SCALE_WARMUP = config.NOISE_SCALE_WARMUP
 NOISE_SCALE_STEADY = config.NOISE_SCALE_STEADY
 
-# Anchor system
-ANCHOR_WEAK_THRESHOLD = config.ANCHOR_WEAK_THRESHOLD
-ANCHOR_MEDIUM_THRESHOLD = config.ANCHOR_MEDIUM_THRESHOLD
-ANCHOR_STRONG_THRESHOLD = config.ANCHOR_STRONG_THRESHOLD
-ANCHOR_PERMANENT_THRESHOLD = config.ANCHOR_PERMANENT_THRESHOLD
-ANCHOR_HIT_REWARD = config.ANCHOR_HIT_REWARD
-ANCHOR_MISS_PENALTY = config.ANCHOR_MISS_PENALTY
-ANCHOR_PARENT_CREDIT = config.ANCHOR_PARENT_CREDIT
-ANCHOR_CHILD_BOOST = config.ANCHOR_CHILD_BOOST
-ANCHOR_DECAY_WEAK = config.ANCHOR_DECAY_WEAK
-ANCHOR_DECAY_MEDIUM = config.ANCHOR_DECAY_MEDIUM
-ANCHOR_DECAY_STRONG = config.ANCHOR_DECAY_STRONG
-ANCHOR_DECAY_PERMANENT = config.ANCHOR_DECAY_PERMANENT
-ANCHOR_EVICT_WEAK_SECONDS = config.ANCHOR_EVICT_WEAK_SECONDS
-ANCHOR_EVICT_MEDIUM_SECONDS = config.ANCHOR_EVICT_MEDIUM_SECONDS
-ANCHOR_EVICT_STRONG_SECONDS = config.ANCHOR_EVICT_STRONG_SECONDS
-ANCHOR_MIN_STRENGTH = config.ANCHOR_MIN_STRENGTH
+# Anchor system (V5: retrieval-driven)
+ANCHOR_SIGNAL_SCALE = config.ANCHOR_SIGNAL_SCALE
+BASE_ABSORPTION_REWARD = config.BASE_ABSORPTION_REWARD
 # Per Step 7: Loss-modulated centroid update parameters
 ANCHOR_LEARNING_RATE_BASE = config.ANCHOR_LEARNING_RATE_BASE
 CENTROID_SHIFT_PENALTY = config.CENTROID_SHIFT_PENALTY
-ANCHOR_PARTICIPATION_FLOOR = config.ANCHOR_PARTICIPATION_FLOOR
 ANCHOR_DEATH_FLOOR = config.ANCHOR_DEATH_FLOOR
 
 # Semantic cache

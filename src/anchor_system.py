@@ -57,24 +57,23 @@ PREDICTION_HORIZON_QUERIES = 3
 MIN_ANCHOR_ATTEMPTS = 20
 MEDIUM_ANCHOR_HIT_RATE = 0.10
 STRONG_ANCHOR_HIT_RATE = 0.25
-PERMANENT_ANCHOR_MIN_ATTEMPTS = 50
-PERMANENT_ANCHOR_HIT_RATE = 0.40
+# PERMANENT tier removed — all anchors decay. Former PERMANENT anchors
+# now classify as STRONG (decay at λ=0.995).
 
 # Default epsilon for belongs_to() — will be overridden by configure_from_corpus_shape()
 DEFAULT_EPSILON = 0.05
 # Default max_radius — will be overridden by configure_from_corpus_shape()
 DEFAULT_MAX_RADIUS = 0.12
 
-# ─── Option A: Additive strength + PERMANENT anchors (V2 proven dynamics) ───
+# ─── Option A: Additive strength, no PERMANENT tier (all anchors decay) ───
 # Strength is additive (unbounded, grows with hits). Confidence mirrors strength
 # for backward compat but is NOT the primary signal.
-# PERMANENT anchors (strength≥90, attempts≥50, hit_rate≥0.40) never decay.
+# No PERMANENT tier — even high-hit-rate anchors decay at STRONG rate (λ=0.995).
 
 # Per query-count exponential decay (V2 proven)
 DECAY_LAMBDA_WEAK = 0.95       # 5% decay per query gap
 DECAY_LAMBDA_MEDIUM = 0.98     # 2% decay per query gap
-DECAY_LAMBDA_STRONG = 0.995    # 0.5% decay per query gap
-DECAY_LAMBDA_PERMANENT = 1.0   # Permanent anchors never decay
+DECAY_LAMBDA_STRONG = 0.995    # 0.5% decay per query gap (was PERMANENT λ=1.0, now all decay)
 DECAY_STRENGTH_FLOOR = 0.05    # Prune threshold (Bug #4)
 
 # V2 reinforcement constants (proven)
@@ -99,9 +98,7 @@ class AnchorType(Enum):
     WEAK = "weak"
     MEDIUM = "medium"
     STRONG = "strong"
-    PERMANENT = "permanent"
-    # Per Option A: PERMANENT anchors restored. Anchors with strength≥90,
-    # attempts≥50, hit_rate≥0.40 become PERMANENT and never decay.
+    PERMANENT = "permanent"  # Legacy — no longer assigned, maps to STRONG at runtime
 
 
 @dataclass
@@ -1030,18 +1027,19 @@ class AnchorSystem:
     def _determine_anchor_type(self, anchor: Anchor) -> AnchorType:
         """Determine anchor type from attempts and hit-rate (V2 proven).
 
-        Per Option A: Reverted to V2's classification. Strength is additive
-        and unbounded, so we use hit-rate + attempts for type classification.
-        PERMANENT anchors (attempts≥50, hit_rate≥0.40) never decay.
+        No PERMANENT tier — all anchors decay. Anchors that would have been
+        PERMANENT (attempts≥50, hit_rate≥0.40) now classify as STRONG and
+        decay at λ=0.995 per query gap.
         """
         attempts = anchor.hits + anchor.misses
         hit_rate = (anchor.hits / attempts) if attempts > 0 else 0.0
 
+        # Former PERMANENT threshold → STRONG (they still decay)
         if (
-            attempts >= PERMANENT_ANCHOR_MIN_ATTEMPTS
-            and hit_rate >= PERMANENT_ANCHOR_HIT_RATE
+            attempts >= 50
+            and hit_rate >= 0.40
         ):
-            return AnchorType.PERMANENT
+            return AnchorType.STRONG
         if attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate > STRONG_ANCHOR_HIT_RATE:
             return AnchorType.STRONG
         elif attempts >= MIN_ANCHOR_ATTEMPTS and hit_rate > MEDIUM_ANCHOR_HIT_RATE:
@@ -1056,8 +1054,7 @@ class AnchorSystem:
     def decay_anchors_by_query_count(self, current_query_num: int) -> int:
         """Decay anchors using query-count exponential decay (V2 proven).
 
-        Per Option A: Reverted to V2's decay model.
-        - PERMANENT anchors never decay (lambda=1.0)
+        No PERMANENT tier — all anchors decay:
         - STRONG anchors decay slowly (lambda=0.995)
         - MEDIUM anchors decay moderately (lambda=0.98)
         - WEAK anchors decay fast (lambda=0.95)
@@ -1078,9 +1075,8 @@ class AnchorSystem:
                 if delta_q <= 0:
                     continue
 
-                if anchor.anchor_type == AnchorType.PERMANENT:
-                    continue
-                elif anchor.anchor_type == AnchorType.STRONG:
+                # No PERMANENT skip — all anchors decay
+                if anchor.anchor_type == AnchorType.STRONG:
                     lam = DECAY_LAMBDA_STRONG
                 elif anchor.anchor_type == AnchorType.MEDIUM:
                     lam = DECAY_LAMBDA_MEDIUM
@@ -1118,11 +1114,11 @@ class AnchorSystem:
     # ═══════════════════════════════════════════════════════════
 
     def get_strong_anchors(self) -> List[Anchor]:
-        """Get all STRONG or PERMANENT anchors (V2 proven)."""
+        """Get all STRONG anchors (no PERMANENT tier — all decay)."""
         return [
             anchor
             for anchor in self.anchors.values()
-            if anchor.anchor_type in [AnchorType.STRONG, AnchorType.PERMANENT]
+            if anchor.anchor_type == AnchorType.STRONG
         ]
 
     def get_dead_anchor_id(self) -> Optional[int]:

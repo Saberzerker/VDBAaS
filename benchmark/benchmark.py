@@ -1356,10 +1356,19 @@ Examples:
     args = parser.parse_args()
 
     # Per pre-flight P1: if gate-threshold override given, patch config before init
+    # Also patch the HybridGate singleton's adaptive threshold (created at import time).
     if args.gate_threshold is not None:
         import src.config as cfg_module
         cfg_module.config.GATE_INITIAL_THRESHOLD = args.gate_threshold
         cfg_module.GATE_INITIAL_THRESHOLD = args.gate_threshold
+        # Patch the already-created HybridGate singleton
+        from src.reranker import get_hybrid_gate
+        gate = get_hybrid_gate()
+        gate.adaptive_threshold.threshold = args.gate_threshold
+        gate.adaptive_threshold.min_threshold = args.gate_threshold  # Lock threshold
+        gate.adaptive_threshold.max_threshold = args.gate_threshold  # Lock threshold
+        # Also patch any anchor-specific thresholds
+        gate.anchor_aware_threshold._global.threshold = args.gate_threshold
 
     # Run benchmark
     benchmark = HybridVDBBenchmark(

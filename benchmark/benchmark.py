@@ -69,6 +69,8 @@ class HybridVDBBenchmark:
         variant: str = "full_hybrid",
         collection_name: Optional[str] = None,
         output_name: Optional[str] = None,
+        cold_start: bool = False,
+        dynamic_dir_override: Optional[str] = None,
     ):
         """
         Initialize benchmark.
@@ -77,6 +79,10 @@ class HybridVDBBenchmark:
             test_mode: "quick" (100 queries) or "full" (1000 queries)
             custom_queries_file: Optional path to custom queries
             output_name: Override output directory name for sweep runs
+            cold_start: Delete dynamic/ (Tier 2) before init to measure
+                        prefetch/reactive contribution from empty cache.
+            dynamic_dir_override: Use this path instead of default dynamic/.
+                        Prevents FAISS corruption when running variants in parallel.
         """
         self.test_mode = test_mode
         self.custom_queries_file = custom_queries_file
@@ -84,6 +90,8 @@ class HybridVDBBenchmark:
         self.top_k = top_k
         self.variant = variant
         self.output_name = output_name
+        self.cold_start = cold_start
+        self.dynamic_dir_override = dynamic_dir_override
         self.workload_dir = resolve_workload_dir(manifest_file=manifest_file)
         self.git_sha = self._get_git_sha()
         self.collection_name = collection_name or (
@@ -253,12 +261,29 @@ class HybridVDBBenchmark:
         self.permanent_dir = Path(config.BASE_LAYER_PATH).resolve()
         self.dynamic_dir = Path(config.DYNAMIC_LAYER_PATH).resolve()
         self.collection_name = config.CLOUD_COLLECTION_NAME
+
+        # Per parallel-safety fix: override dynamic dir to isolate per-variant.
+        # Without this, concurrent variants corrupt each other's FAISS indices.
+        if self.dynamic_dir_override:
+            self.dynamic_dir = Path(self.dynamic_dir_override).resolve()
+            config.DYNAMIC_LAYER_PATH = str(self.dynamic_dir)
+
+        # Per cold-start fix: clear dynamic/ so Tier 2 starts empty.
+        # Without this, pre-seeded FAISS index masks the contribution of
+        # prefetch vs reactive_cache (both read same disk state).
+        if self.cold_start and self.dynamic_dir.exists():
+            import shutil
+            print(f"[COLD-START] Clearing Tier 2 dynamic dir: {self.dynamic_dir}")
+            shutil.rmtree(self.dynamic_dir)
+            self.dynamic_dir.mkdir(parents=True, exist_ok=True)
         self.results["config"].update(
             {
                 "collection_name": self.collection_name,
                 "permanent_dir": str(self.permanent_dir),
                 "dynamic_dir": str(self.dynamic_dir),
                 "gate_threshold_override": config.GATE_INITIAL_THRESHOLD if hasattr(config, 'GATE_INITIAL_THRESHOLD') else None,
+                "cold_start": self.cold_start,
+                "dynamic_dir_override": self.dynamic_dir_override,
             }
         )
 
@@ -1366,6 +1391,17 @@ Examples:
         "--output-name", type=str, default=None,
         help="Override output directory name for sweep runs.",
     )
+    parser.add_argument(
+        "--cold-start", action="store_true", default=False,
+        help="Delete dynamic/ (Tier 2) directory before init. "
+             "Ensures empty Tier 2 so prefetch/reactive contribution is measured, not pre-seeded cache.",
+    )
+    parser.add_argument(
+        "--dynamic-dir-override", type=str, default=None,
+        help="Override dynamic/ (Tier 2) directory path. "
+             "REQUIRED when running multiple variants in parallel — each variant must have "
+             "its own isolated dynamic/ dir to prevent FAISS index corruption from concurrent writes.",
+    )
 
     args = parser.parse_args()
 
@@ -1393,6 +1429,8 @@ Examples:
         variant=args.variant,
         collection_name=args.collection_name,
         output_name=args.output_name,
+        cold_start=args.cold_start,
+        dynamic_dir_override=args.dynamic_dir_override,
     )
     benchmark.run()
 

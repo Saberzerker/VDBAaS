@@ -140,10 +140,18 @@ class QueryGenerator:
                 query_metadata.append(metadata)
                 if limit and len(query_ids) >= limit:
                     break
-
-        query_embeddings = self.data_loader.generate_embeddings(
-            query_texts, prefix="query: "
-        )
+        # Check for cached embeddings
+        cache_path = Path(file_path).parent / (Path(file_path).stem.replace('_manifest', '') + '_query_embeddings.npy')
+        if cache_path.exists():
+            print(f"[QUERIES] Loading cached embeddings from {cache_path}")
+            query_embeddings = np.load(str(cache_path))
+            if query_embeddings.shape[0] == len(query_ids):
+                print(f"[QUERIES] Cache hit: {query_embeddings.shape}")
+            else:
+                print(f"[QUERIES] Cache shape mismatch ({query_embeddings.shape[0]} vs {len(query_ids)}), re-encoding...")
+                query_embeddings = self.data_loader.generate_embeddings(query_texts, prefix="query: ")
+        else:
+            query_embeddings = self.data_loader.generate_embeddings(query_texts, prefix="query: ")
 
         print(f"[QUERIES] Loaded {len(query_ids)} labeled manifest queries")
         return (

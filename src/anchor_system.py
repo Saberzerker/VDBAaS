@@ -288,7 +288,12 @@ class AnchorSystem:
 
             if within_dists:
                 within_dists = np.array(within_dists)
-                epsilon = float(np.percentile(within_dists, 75))
+                # Per anchor policy: P50 creates ~20-30 topic-level anchors
+                # instead of P75's 7-8 mega-basins. P75 absorbs parallel moves
+                # (same topic, different aspect) into one anchor, which defeats
+                # the purpose of anchor-driven T2 prefetch.
+                # Based on: Bruhn & Zaragoza 2004; Han 2004 query reformulation types.
+                epsilon = float(np.percentile(within_dists, 50))
                 epsilon = max(epsilon, 0.02)  # floor at 0.02
                 self.set_epsilon(epsilon)
                 # Per mega-anchor fix: max_radius from within-session P95.
@@ -299,9 +304,9 @@ class AnchorSystem:
                 self.set_max_radius(max_radius_session)
                 logger.info(
                     f"[ANCHORS] Session-aware epsilon: {epsilon:.4f} "
-                    f"(P75 of {len(within_dists)} within-session distances, "
+                    f"(P50 of {len(within_dists)} within-session distances, "
                     f"{len(session_groups)} sessions, "
-                    f"mean={within_dists.mean():.4f}, P50={np.percentile(within_dists, 50):.4f})"
+                    f"mean={within_dists.mean():.4f}, P75={np.percentile(within_dists, 75):.4f})"
                 )
                 logger.info(
                     f"[ANCHORS] Session-aware max_radius: {max_radius_session:.4f} "
@@ -324,7 +329,8 @@ class AnchorSystem:
             dist_matrix = 1.0 - sim_matrix
             np.fill_diagonal(dist_matrix, np.inf)
             knn_dists = np.sort(dist_matrix, axis=1)[:, :k]
-            epsilon = float(np.percentile(knn_dists, 75))
+            # Per anchor policy: P50 for finer-grained anchors (same rationale as session-aware)
+            epsilon = float(np.percentile(knn_dists, 50))
             epsilon = max(epsilon, 0.02)
             self.set_epsilon(epsilon)
         elif self._epsilon == 0.05:

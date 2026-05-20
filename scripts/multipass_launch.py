@@ -66,9 +66,14 @@ def make_env(cluster, collection):
     }
 
 
-def get_dynamic_dir(workload_dir: Path, variant: str, pass_num: int) -> Path:
-    """Dynamic dir for a specific pass. P1 uses dynamic_{variant}_p1, etc."""
-    return workload_dir / f"dynamic_{variant}_p{pass_num}"
+def get_dynamic_dir(workload_dir: Path, variant: str, pass_num: int,
+                    suffix: str = "") -> Path:
+    """Dynamic dir for a specific pass. P1 uses dynamic_{variant}_p1, etc.
+    If suffix is provided, appends _{suffix} to the dir name."""
+    name = f"dynamic_{variant}_p{pass_num}"
+    if suffix:
+        name += f"_{suffix}"
+    return workload_dir / name
 
 
 def build_cmd(variant: str, dataset: str, pass_num: int, cold_start: bool,
@@ -93,7 +98,7 @@ def build_cmd(variant: str, dataset: str, pass_num: int, cold_start: bool,
 
 
 def run_pass(variant: str, dataset: str, pass_num: int, cluster_idx: int,
-             cold_start: bool, gate_threshold: float = None):
+             cold_start: bool, gate_threshold: float = None, suffix: str = ""):
     """Run a single pass of the benchmark.
 
     For P1: cold_start=True, fresh dynamic dir.
@@ -104,15 +109,15 @@ def run_pass(variant: str, dataset: str, pass_num: int, cluster_idx: int,
     cluster = CLUSTERS[cluster_idx]
 
     if pass_num == 1:
-        dynamic_dir = get_dynamic_dir(workload_dir, variant, 1)
+        dynamic_dir = get_dynamic_dir(workload_dir, variant, 1, suffix)
         # P1: cold start — clear the dir
         if dynamic_dir.exists():
             shutil.rmtree(dynamic_dir)
         dynamic_dir.mkdir(parents=True, exist_ok=True)
     else:
         # P2/P3: copy previous pass's dynamic dir as seed
-        prev_dir = get_dynamic_dir(workload_dir, variant, pass_num - 1)
-        dynamic_dir = get_dynamic_dir(workload_dir, variant, pass_num)
+        prev_dir = get_dynamic_dir(workload_dir, variant, pass_num - 1, suffix)
+        dynamic_dir = get_dynamic_dir(workload_dir, variant, pass_num, suffix)
 
         if not prev_dir.exists():
             print(f"[FATAL] Previous pass dynamic dir not found: {prev_dir}")
@@ -126,6 +131,8 @@ def run_pass(variant: str, dataset: str, pass_num: int, cluster_idx: int,
         print(f"[P{pass_num}] Seeded dynamic dir from P{pass_num - 1}: {prev_dir} -> {dynamic_dir}")
 
     output_name = f"multipass/{dataset}_{variant}_p{pass_num}"
+    if suffix:
+        output_name += f"_{suffix}"
     cmd = build_cmd(
         variant=variant,
         dataset=dataset,
@@ -178,7 +185,7 @@ def run_pass(variant: str, dataset: str, pass_num: int, cluster_idx: int,
 
 
 def run_multipass(variant: str, dataset: str, cluster_idx: int,
-                  gate_threshold: float = None):
+                  gate_threshold: float = None, suffix: str = ""):
     """Run P1→P2→P3 for a single variant on a single cluster."""
     for pass_num in range(1, NUM_PASSES + 1):
         cold_start = (pass_num == 1)
@@ -189,6 +196,7 @@ def run_multipass(variant: str, dataset: str, cluster_idx: int,
             cluster_idx=cluster_idx,
             cold_start=cold_start,
             gate_threshold=gate_threshold,
+            suffix=suffix,
         )
         if not success:
             print(f"[ABORT] Stopping multipass for {variant} after P{pass_num} failure.")
@@ -196,7 +204,7 @@ def run_multipass(variant: str, dataset: str, cluster_idx: int,
     return True
 
 
-def run_all_multipass(dataset: str, gate_threshold: float = None):
+def run_all_multipass(dataset: str, gate_threshold: float = None, suffix: str = ""):
     """Run P1→P2→P3 for all 3 hybrid variants, each on a separate cluster.
 
     Uses clusters 1-3 for reactive_cache, full_hybrid, parallel_hybrid.
@@ -212,6 +220,7 @@ def run_all_multipass(dataset: str, gate_threshold: float = None):
             dataset=dataset,
             cluster_idx=i,
             gate_threshold=gate_threshold,
+            suffix=suffix,
         )
         results[variant] = "PASS" if success else "FAIL"
 
@@ -232,6 +241,8 @@ def run_all_multipass(dataset: str, gate_threshold: float = None):
         ndcgs = []
         for p in range(1, NUM_PASSES + 1):
             output_name = f"multipass/{dataset}_{variant}_p{p}"
+            if suffix:
+                output_name += f"_{suffix}"
             results_path = PROJECT / "benchmark" / "results" / output_name / "results.json"
             if results_path.exists():
                 with open(results_path) as f:
@@ -261,7 +272,7 @@ def run_all_multipass(dataset: str, gate_threshold: float = None):
 
 
 def print_commands(variant: str, dataset: str, cluster_idx: int,
-                   gate_threshold: float = None):
+                   gate_threshold: float = None, suffix: str = ""):
     """Print copy-paste commands for running multipass in separate terminals."""
     collection, manifest_path = DATASETS[dataset]
     workload_dir = Path(PROJECT / manifest_path).parent.parent
@@ -274,20 +285,23 @@ def print_commands(variant: str, dataset: str, cluster_idx: int,
     ]
     env_line = " ; ".join(env_parts)
 
-    print(f"# === MULTIPASS COMMANDS for {variant} on {dataset} ===")
+    suffix_tag = f" ({suffix})" if suffix else ""
+    print(f"# === MULTIPASS COMMANDS for {variant} on {dataset}{suffix_tag} ===")
     print(f"# Run each pass sequentially in the SAME terminal.\n")
 
     for pass_num in range(1, NUM_PASSES + 1):
         cold_start = (pass_num == 1)
-        dynamic_dir = get_dynamic_dir(workload_dir, variant, pass_num)
+        dynamic_dir = get_dynamic_dir(workload_dir, variant, pass_num, suffix)
 
         if pass_num > 1:
-            prev_dir = get_dynamic_dir(workload_dir, variant, pass_num - 1)
+            prev_dir = get_dynamic_dir(workload_dir, variant, pass_num - 1, suffix)
             print(f"# P{pass_num}: Copy P{pass_num-1} state")
             print(f'Copy-Item -Recurse -Force "{prev_dir}" "{dynamic_dir}"')
             print()
 
         output_name = f"multipass/{dataset}_{variant}_p{pass_num}"
+        if suffix:
+            output_name += f"_{suffix}"
         cmd = build_cmd(
             variant=variant,
             dataset=dataset,
@@ -307,9 +321,9 @@ def print_commands(variant: str, dataset: str, cluster_idx: int,
 def main():
     if len(sys.argv) < 2:
         print("Usage:")
-        print("  multipass_launch.py print-commands --variant reactive_cache [--dataset qrecc] [--gate-threshold 0.86]")
-        print("  multipass_launch.py run --variant reactive_cache [--dataset qrecc] [--cluster 0] [--gate-threshold 0.86]")
-        print("  multipass_launch.py run-all [--dataset qrecc] [--gate-threshold 0.86]")
+        print("  multipass_launch.py print-commands --variant reactive_cache [--dataset qrecc] [--gate-threshold 0.86] [--suffix P50]")
+        print("  multipass_launch.py run --variant reactive_cache [--dataset qrecc] [--cluster 0] [--gate-threshold 0.86] [--suffix P50]")
+        print("  multipass_launch.py run-all [--dataset qrecc] [--gate-threshold 0.86] [--suffix P50]")
         print(f"\nDatasets: {', '.join(DATASETS.keys())}")
         print(f"Hybrid variants: {', '.join(HYBRID_VARIANTS)}")
         print(f"Baseline variants: {', '.join(BASELINE_VARIANTS)}")
@@ -324,6 +338,7 @@ def main():
     dataset = "qrecc"
     cluster_idx = 0
     gate_threshold = None
+    suffix = ""
 
     i = 2
     while i < len(sys.argv):
@@ -339,6 +354,9 @@ def main():
         elif sys.argv[i] == "--gate-threshold" and i + 1 < len(sys.argv):
             gate_threshold = float(sys.argv[i + 1])
             i += 2
+        elif sys.argv[i] == "--suffix" and i + 1 < len(sys.argv):
+            suffix = sys.argv[i + 1]
+            i += 2
         else:
             i += 1
 
@@ -347,18 +365,18 @@ def main():
         sys.exit(1)
 
     if action == "print-commands":
-        print_commands(variant, dataset, cluster_idx, gate_threshold)
+        print_commands(variant, dataset, cluster_idx, gate_threshold, suffix)
 
     elif action == "run":
         if variant in BASELINE_VARIANTS:
             print(f"[INFO] {variant} is a baseline — no learning, running P1 only.")
             run_pass(variant, dataset, 1, cluster_idx, cold_start=True,
-                     gate_threshold=gate_threshold)
+                     gate_threshold=gate_threshold, suffix=suffix)
         else:
-            run_multipass(variant, dataset, cluster_idx, gate_threshold)
+            run_multipass(variant, dataset, cluster_idx, gate_threshold, suffix)
 
     elif action == "run-all":
-        run_all_multipass(dataset, gate_threshold)
+        run_all_multipass(dataset, gate_threshold, suffix)
 
     else:
         print(f"Unknown action: {action}")

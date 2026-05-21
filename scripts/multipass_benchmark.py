@@ -16,10 +16,7 @@ Based on: anchor-driven prefetch learning, per §19 CONTEXT.md
 
 import argparse
 import json
-import os
-import sys
 import time
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -193,14 +190,32 @@ def main():
             "avg_latency_ms": round(np.mean(latencies), 1),
             "p50_latency_ms": round(np.median(latencies), 1),
             "anchors_total": anchor_stats.get("total_anchors", 0),
-            "anchors_strong": anchor_stats.get("strong_count", 0),
-            "anchors_medium": anchor_stats.get("medium_count", 0),
-            "anchors_weak": anchor_stats.get("weak_count", 0),
-            "anchors_dormant": anchor_stats.get("dormant_count", 0),
+            # Per Bug 7 fix: get_anchor_stats() returns anchor_types dict,
+            # not flat strong_count/medium_count keys.
+            "anchors_strong": anchor_stats.get("anchor_types", {}).get("strong", 0),
+            "anchors_medium": anchor_stats.get("anchor_types", {}).get("medium", 0),
+            "anchors_weak": anchor_stats.get("anchor_types", {}).get("weak", 0),
+            "anchors_dormant": anchor_stats.get("anchor_types", {}).get("permanent", 0),
             "cache_size": result.get("dynamic_size_after", 0),
         }
 
         all_pass_results.append(pass_summary)
+
+        # Per prefetch quality audit: dump admission and reuse logs after each pass
+        router = bench.router
+        audit_dir = Path(args.output_dir) / (args.output_name or f"multipass_{args.variant}_gate{args.gate_threshold}")
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        admission_log_path = audit_dir / f"pass{pass_num}_admission_log.json"
+        reuse_log_path = audit_dir / f"pass{pass_num}_reuse_log.json"
+        try:
+            with open(admission_log_path, "w") as f:
+                json.dump(router.prefetch_admission_log, f, indent=2)
+            with open(reuse_log_path, "w") as f:
+                json.dump(router.reuse_log, f, indent=2)
+            print(f"  Admission log: {len(router.prefetch_admission_log)} entries -> {admission_log_path}")
+            print(f"  Reuse log:     {len(router.reuse_log)} entries -> {reuse_log_path}")
+        except Exception as e:
+            print(f"  [WARN] Failed to dump audit logs: {e}")
 
         print(f"\n--- PASS {pass_num} RESULTS ---")
         print(f"  nDCG@5:      {retrieval['nDCG@5']:.4f}")

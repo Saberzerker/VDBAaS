@@ -14,6 +14,7 @@ Both use e5-base-v2 embeddings (same as our system).
 
 Usage:
     python -X utf8 scripts/run_cache_baselines.py --method true_lru --workload qrecc
+    python -X utf8 scripts/run_cache_baselines.py --method true_lru --workload qrecc --manifest session_manifest_medium.jsonl
     python -X utf8 scripts/run_cache_baselines.py --method freq_cache --workload qrecc
     python -X utf8 scripts/run_cache_baselines.py --method all --workload all
 
@@ -63,7 +64,17 @@ def load_corpus(workload_dir: Path) -> Tuple[List[str], List[str]]:
     return doc_ids, texts
 
 
-def find_manifest(workload_dir: Path) -> Path:
+def find_manifest(workload_dir: Path, manifest_name: Optional[str] = None) -> Path:
+    """Find a manifest file in the workload directory.
+    
+    If manifest_name is given (e.g. 'session_manifest_medium.jsonl'),
+    use it directly. Otherwise fall back to the default search order.
+    """
+    if manifest_name:
+        candidate = workload_dir / manifest_name
+        if candidate.exists():
+            return candidate
+        raise FileNotFoundError(f"Manifest '{manifest_name}' not found in {workload_dir}")
     for name in ("session_manifest.jsonl", "queries_manifest.jsonl"):
         candidate = workload_dir / name
         if candidate.exists():
@@ -257,12 +268,13 @@ class BoundedCache:
 # Run simulation
 # ──────────────────────────────────────────────────────────
 
-def run_simulation(method: str, workload_dir: Path, top_k: int = 5):
+def run_simulation(method: str, workload_dir: Path, top_k: int = 5,
+                   manifest_name: Optional[str] = None):
     """Run a cache baseline simulation on a workload."""
     import faiss
 
     doc_ids, doc_texts = load_corpus(workload_dir)
-    manifest = find_manifest(workload_dir)
+    manifest = find_manifest(workload_dir, manifest_name)
     query_ids, query_texts, expected_ids_list, metadata = load_queries(manifest)
 
     # Load corpus embeddings
@@ -413,6 +425,8 @@ if __name__ == "__main__":
     parser.add_argument("--method", choices=["true_lru", "freq_cache", "all"],
                        default="all")
     parser.add_argument("--workload", default="all")
+    parser.add_argument("--manifest", default=None,
+                        help="Manifest filename in workload dir (e.g. session_manifest_medium.jsonl)")
     args = parser.parse_args()
 
     workloads = discover_workloads()
@@ -428,7 +442,7 @@ if __name__ == "__main__":
             print(f"\n{'#'*70}")
             print(f"# {method} on {wkey}")
             print(f"{'#'*70}")
-            results = run_simulation(method, workloads[wkey])
+            results = run_simulation(method, workloads[wkey], manifest_name=args.manifest)
             out_dir = RESULTS_DIR / "baselines" / method / wkey.replace("/", "_")
             m = save_results(results, out_dir, method, wkey)
             all_results[f"{method}/{wkey}"] = m

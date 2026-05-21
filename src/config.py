@@ -208,6 +208,12 @@ class Config:
     CALIBRATION_PROBE_INTERVAL_WARMUP = 5  # Warmup: every 5th query probes cloud
     CALIBRATION_PROBE_INTERVAL_STEADY = 10 # Steady: every 10th query probes cloud
 
+    # Per Fix A: minimum quality floor for local serving.
+    # If best_local_similarity < this threshold, force cloud fallback
+    # regardless of gate decision. Catches queries where local results
+    # are nearly irrelevant but BM25 pushes gate signal above threshold.
+    MIN_LOCAL_QUALITY_FLOOR = 0.30
+
     # Phase-based prefetch thresholds (used for PREDICTION matching, not admission)
     # Per §19.2 D1: raised from 0.85/0.90/0.92 to 0.98 across all phases.
     NEIGHBORHOOD_THRESHOLD_COLD = 0.98  # Cold start — only block exact dupes
@@ -370,6 +376,7 @@ CALIBRATION_WARMUP_QUERIES = config.CALIBRATION_WARMUP_QUERIES
 CALIBRATION_PROBE_INTERVAL_COLD = config.CALIBRATION_PROBE_INTERVAL_COLD
 CALIBRATION_PROBE_INTERVAL_WARMUP = config.CALIBRATION_PROBE_INTERVAL_WARMUP
 CALIBRATION_PROBE_INTERVAL_STEADY = config.CALIBRATION_PROBE_INTERVAL_STEADY
+MIN_LOCAL_QUALITY_FLOOR = config.MIN_LOCAL_QUALITY_FLOOR
 NOISE_SCALE_COLD = config.NOISE_SCALE_COLD
 NOISE_SCALE_WARMUP = config.NOISE_SCALE_WARMUP
 NOISE_SCALE_STEADY = config.NOISE_SCALE_STEADY

@@ -334,6 +334,76 @@ class StorageEngine:
                 logger.info(
                     f"[STORAGE] Loaded dynamic: {len(self.dynamic_ids)} vectors"
                 )
+
+                # Per T2 bounded admission fix: if loaded T2 exceeds capacity,
+                # trim to capacity by evicting lowest-weight vectors.
+                # This happens when a previous run left T2 over-capacity on disk
+                # (e.g., CAsT 2020 had 455 vectors with capacity 151).
+                current = self._count_dynamic()
+                if current > self.dynamic_capacity:
+                    excess = current - self.dynamic_capacity
+                    logger.warning(
+                        f"[STORAGE] T2 over-capacity on load: {current}/{self.dynamic_capacity}. "
+                        f"Trimming {excess} lowest-weight vectors."
+                    )
+                    # Sort by weight ascending, keep top-capacity
+                    active = [
+                        (vid, meta.get("weight", 1.0))
+                        for vid, meta in self.dynamic_metadata.items()
+                        if vid not in self.deleted_ids
+                    ]
+                    active.sort(key=lambda x: x[1], reverse=True)  # highest weight first
+                    keep_ids = set(vid for vid, _ in active[:self.dynamic_capacity])
+                    
+                    # Rebuild index with only kept vectors
+                    kept_ids = []
+                    kept_meta = {}
+                    kept_cache = {}
+                    new_index = faiss.IndexFlatL2(self.dimension)
+                    
+                    for vid in keep_ids:
+                        if vid not in self.dynamic_metadata:
+                            continue
+                        # Try cache first, then FAISS reconstruct
+                        vector = self.dynamic_vectors_cache.get(vid)
+                        if vector is None:
+                            meta = self.dynamic_metadata[vid]
+                            local_idx = meta.get("local_idx")
+                            if local_idx is not None and local_idx < self.dynamic_index.ntotal:
+                                try:
+                                    vector = self.dynamic_index.reconstruct(int(local_idx))
+                                except Exception:
+                                    continue
+                        if vector is not None:
+                            new_index.add(vector.reshape(1, -1).astype("float32"))
+                            new_local_idx = len(kept_ids)
+                            meta = dict(self.dynamic_metadata[vid])
+                            meta["local_idx"] = new_local_idx
+                            kept_ids.append(vid)
+                            kept_meta[vid] = meta
+                            if vid in self.dynamic_vectors_cache:
+                                kept_cache[vid] = self.dynamic_vectors_cache[vid]
+                    
+                    self.dynamic_index = new_index
+                    self.dynamic_ids = kept_ids
+                    self.dynamic_metadata = kept_meta
+                    self.dynamic_vectors_cache = kept_cache
+                    self.deleted_ids.clear()
+                    
+                    # Rebuild metadata index
+                    self.metadata_index = {
+                        "source": __import__("collections").defaultdict(set),
+                        "cluster_id": __import__("collections").defaultdict(set),
+                        "anchor_id": __import__("collections").defaultdict(set),
+                        "weight_bucket": __import__("collections").defaultdict(set),
+                    }
+                    for vid, meta in self.dynamic_metadata.items():
+                        self._index_metadata(vid, meta)
+                    
+                    logger.info(
+                        f"[STORAGE] Post-trim: {self._count_dynamic()}/{self.dynamic_capacity}"
+                    )
+
             except Exception as e:
                 logger.error(f"[STORAGE] Failed to load dynamic: {e}")
 
@@ -548,17 +618,28 @@ class StorageEngine:
                         diagnostics["cache_duplicate_skip_count"] = 1
                         return diagnostics
 
-            if not self.has_dynamic_space(1):
-                # Per co-evolutionary loop: try anchor-weight eviction first,
-                # fall back to weight-based eviction if no callback registered
+            # Per T2 bounded admission fix: evict in a LOOP until space is available.
+            # Previous code evicted only 1 vector, but if T2 is far over capacity
+            # (e.g., 455/151 after loading from disk), a single eviction doesn't
+            # free enough space → insert_dynamic raises ValueError → admission fails.
+            # This caused CAsT 2020 T2 to grow unboundedly (455 vectors, 0 evictions).
+            MAX_EVICT_PER_ADMIT = 50  # Safety limit per single admission
+            evict_count = 0
+            while not self.has_dynamic_space(1) and evict_count < MAX_EVICT_PER_ADMIT:
                 evict_id = self._evict_by_anchor_strength()
                 if not evict_id:
                     evict_id = self.get_weakest_dynamic_vector()
                 if not evict_id:
-                    diagnostics["cache_insert_failed_count"] = 1
-                    return diagnostics
+                    break  # Nothing left to evict
                 self.delete_dynamic(evict_id)
-                diagnostics["cache_evicted_count"] = 1
+                evict_count += 1
+
+            diagnostics["cache_evicted_count"] = evict_count
+
+            if not self.has_dynamic_space(1):
+                # Still no space after max evictions — give up
+                diagnostics["cache_insert_failed_count"] = 1
+                return diagnostics
 
             try:
                 self.insert_dynamic(candidate, [vec_id], metadata)
@@ -652,9 +733,22 @@ class StorageEngine:
         new_vectors_cache = {}
 
         for new_local_idx, vec_id in enumerate(active_ids):
-            vector = self.get_vector_by_id(vec_id)
+            # Per compaction fix: try cache first, then FAISS reconstruct.
+            # get_vector_by_id only checks dynamic_vectors_cache and returns None
+            # for vectors not cached, which causes compaction to drop them entirely.
+            vector = self.dynamic_vectors_cache.get(vec_id)
             if vector is None:
-                continue
+                # Fall back to FAISS reconstruct using local_idx from metadata
+                meta = self.dynamic_metadata.get(vec_id)
+                if meta is not None:
+                    local_idx = meta.get("local_idx")
+                    if local_idx is not None and local_idx < self.dynamic_index.ntotal:
+                        try:
+                            vector = self.dynamic_index.reconstruct(int(local_idx))
+                        except Exception:
+                            continue
+                if vector is None:
+                    continue
 
             new_index.add(vector.reshape(1, -1).astype("float32"))
             new_ids.append(vec_id)

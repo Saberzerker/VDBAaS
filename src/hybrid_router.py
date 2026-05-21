@@ -51,6 +51,7 @@ from src.config import (
     CALIBRATION_PROBE_INTERVAL_COLD,
     CALIBRATION_PROBE_INTERVAL_WARMUP,
     CALIBRATION_PROBE_INTERVAL_STEADY,
+    MIN_LOCAL_QUALITY_FLOOR,
 )
 from src.reranker import get_hybrid_gate
 
@@ -170,7 +171,7 @@ class HybridRouter:
             f"[ROUTER] TIER 2: Dynamic ({DYNAMIC_LAYER_CAPACITY} vectors, learning)"
         )
         logger.info("[ROUTER] TIER 3: Cloud (9,482 vectors, truth)")
-        logger.info("[ROUTER] âš¡ Parallel tier search enabled")
+        logger.info("[ROUTER] Parallel tier search enabled")
         logger.info(
             f"[ROUTER] Variant: {self.routing_mode} (prefetch={self.prefetch_enabled})"
         )
@@ -417,34 +418,29 @@ class HybridRouter:
         result["cluster_access_count"] = access_count
 
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-        # STEP 3 & 4: Search TIER 1 + TIER 2 IN PARALLEL âš¡
-        # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+        # STEP 3 & 4: Search TIER 1 + TIER 2 SEQUENTIALLY
+        # Per Bug 6 fix: Replaced parallel ThreadPoolExecutor search with
+        # sequential calls. Both share a single RLock in storage_engine, so
+        # they were never truly parallel — thread overhead added latency.
+        # Sequential search on our index sizes (T1~60, T2~2700) is <1ms.
+        # The old parallel code had a catastrophic bug: a single try/except
+        # wrapped both futures, so a timeout on EITHER tier zeroed BOTH
+        # result sets → empty local results → cloud fallback → quality drop.
 
-        logger.debug("[ROUTER] ðŸ” Searching TIER 1 + TIER 2 in parallel...")
+        logger.debug("[ROUTER] Searching TIER 1 then TIER 2 sequentially...")
         local_search_start = time.time()
 
-        # âœ… PARALLEL SEARCH: Launch both tier searches concurrently
-        tier1_future = self.tier_search_executor.submit(
-            self.local_vdb.search_permanent, query_vector, k
-        )
-        tier2_future = self.tier_search_executor.submit(
-            self.local_vdb.search_dynamic, query_vector, k
-        )
-
-        # Wait for both to complete (timeout 100ms)
-        try:
-            tier1_ids, tier1_scores = tier1_future.result(timeout=0.1)
-            tier2_ids, tier2_scores = tier2_future.result(timeout=0.1)
-        except concurrent.futures.TimeoutError:
-            logger.warning("[ROUTER] âš ï¸ Tier search timeout (>100ms)")
-            tier1_ids, tier1_scores = [], []
-            tier2_ids, tier2_scores = [], []
+        # Per Bug 6 fix: sequential search, no timeout, no thread pool.
+        # Each call is <1ms for our index sizes. No shared-lock contention.
+        tier1_ids, tier1_scores = self.local_vdb.search_permanent(query_vector, k)
+        tier2_ids, tier2_scores = self.local_vdb.search_dynamic(query_vector, k)
 
         total_local_latency = (time.time() - local_search_start) * 1000
+        # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
         result["tier1_results"] = len(tier1_ids)
         result["tier2_results"] = len(tier2_ids)
-        result["parallel_search_latency_ms"] = total_local_latency
+        result["local_search_latency_ms"] = total_local_latency
 
         # Get dynamic space stats
         dynamic_stats = self.local_vdb.get_dynamic_stats()
@@ -583,6 +579,19 @@ cluster_id,
         # fallback naturally. Reactive cache + gate calibration still happen
         # via the cloud-fallback path below. Same outcome, no forced override.
 
+        # Per Fix A: quality floor — if local results are garbage, force cloud
+        # The gate can accept local results even when best_local_similarity is
+        # very low (BM25 pushes signal above threshold). This catches the 11
+        # queries where local is nearly irrelevant but gate says accept.
+        if should_serve_locally and best_local_similarity < MIN_LOCAL_QUALITY_FLOOR:
+            should_serve_locally = False
+            result["quality_floor_reject"] = True
+            logger.info(
+                f"[QUALITY-FLOOR] q={self.query_count} "
+                f"best_local_sim={best_local_similarity:.3f} < floor={MIN_LOCAL_QUALITY_FLOOR} "
+                f"→ forcing cloud"
+            )
+
         if should_serve_locally:
             # Gate passed — serve local, but shadow-probe cloud periodically
             best_result = all_local_results[0]
@@ -596,7 +605,15 @@ cluster_id,
                     )
 
                     def _shadow_probe_callback(future):
-                        """Async: compare local vs cloud, feed gate calibration."""
+                        """Async: compare local vs cloud, feed gate calibration, cache cloud results in T2.
+
+                        Per shadow-probe T2 caching fix: shadow probes already query cloud
+                        for calibration. The cloud results are ground truth — confirmed relevant.
+                        Caching them in T2 breaks the vicious cycle where wrong-but-close docs
+                        stay in T2 forever (high cosine → gate accepts → no cloud fallback →
+                        never corrected). Shadow probe results use bypass_neighborhood=True
+                        (same as reactive cache) since they're confirmed-relevant.
+                        """
                         try:
                             sp_ids, sp_scores, _ = future.result(timeout=5.0)
                             if sp_scores:
@@ -612,6 +629,27 @@ cluster_id,
                                     f"gate_signal={gate_signal:.3f} "
                                     f"cloud_top_sim={float(sp_scores[0]):.3f}"
                                 )
+                            # Per shadow-probe T2 caching: cache cloud results in T2.
+                            # These are confirmed-relevant (cloud ground truth), same as reactive cache.
+                            if sp_ids and sp_scores:
+                                try:
+                                    cache_diag = self._cache_neighborhood_to_tier2(
+                                        cloud_ids=[str(cid) for cid in sp_ids],
+                                        cloud_scores=[float(s) for s in sp_scores],
+                                        query_vector=query_vector,
+                                        cluster_id=cluster_id,
+                                        bypass_neighborhood=True,  # Confirmed-relevant, same as reactive
+                                        source_anchor_id=matching_anchor_id,
+                                    )
+                                    logger.info(
+                                        f"[SHADOW-PROBE-CACHE] q={self.query_count} "
+                                        f"admitted={cache_diag.get('cache_admitted_count', 0)} "
+                                        f"evicted={cache_diag.get('cache_evicted_count', 0)} "
+                                        f"skipped_id={cache_diag.get('cache_id_skip_count', 0)} "
+                                        f"skipped_t1={cache_diag.get('cache_tier1_skip_count', 0)}"
+                                    )
+                                except Exception as ce:
+                                    logger.warning(f"[SHADOW-PROBE-CACHE] Cache failed: {ce}")
                         except Exception as e:
                             logger.warning(f"[SHADOW-PROBE] Failed: {e}")
 
@@ -947,6 +985,17 @@ cluster_id,
 
         can_serve_locally = local_has_k_results and should_serve_locally
 
+        # Per Fix A: quality floor — if local results are garbage, force cloud
+        if can_serve_locally and best_local_similarity < MIN_LOCAL_QUALITY_FLOOR:
+            can_serve_locally = False
+            should_serve_locally = False
+            result["quality_floor_reject"] = True
+            logger.info(
+                f"[QUALITY-FLOOR] q={self.query_count} "
+                f"best_local_sim={best_local_similarity:.3f} < floor={MIN_LOCAL_QUALITY_FLOOR} "
+                f"→ forcing cloud (reactive_cache)"
+            )
+
         # ═══════════════════════════════════════════════════════════════════════
         # PHASE 5.7: CALIBRATION PHASE DETERMINATION
         # ═══════════════════════════════════════════════════════════════════════
@@ -1153,7 +1202,12 @@ cluster_id,
                 # local top-1 with cloud top-5 and feed gate.record_outcome().
                 # This is async — the user already has local results.
                 def _shadow_probe_callback(future):
-                    """Async callback: compare local vs cloud, feed gate calibration."""
+                    """Async callback: compare local vs cloud, feed gate calibration, cache in T2.
+
+                    Per shadow-probe T2 caching fix: same as full_hybrid version.
+                    Cloud results are confirmed-relevant ground truth. Cache them
+                    to break the vicious cycle of wrong-but-close docs in T2.
+                    """
                     try:
                         sp_ids, sp_scores, _ = future.result(timeout=5.0)
                         if sp_scores:
@@ -1169,6 +1223,26 @@ cluster_id,
                                 f"gate_signal={gate_signal:.3f} "
                                 f"cloud_top_sim={float(sp_scores[0]):.3f}"
                             )
+                        # Per shadow-probe T2 caching: cache cloud results in T2.
+                        if sp_ids and sp_scores:
+                            try:
+                                cache_diag = self._cache_neighborhood_to_tier2(
+                                    cloud_ids=[str(cid) for cid in sp_ids],
+                                    cloud_scores=[float(s) for s in sp_scores],
+                                    query_vector=query_vector,
+                                    cluster_id=cluster_id,
+                                    bypass_neighborhood=True,  # Confirmed-relevant, same as reactive
+                                    source_anchor_id=matching_anchor_id,
+                                )
+                                logger.info(
+                                    f"[SHADOW-PROBE-CACHE] q={self.query_count} "
+                                    f"admitted={cache_diag.get('cache_admitted_count', 0)} "
+                                    f"evicted={cache_diag.get('cache_evicted_count', 0)} "
+                                    f"skipped_id={cache_diag.get('cache_id_skip_count', 0)} "
+                                    f"skipped_t1={cache_diag.get('cache_tier1_skip_count', 0)}"
+                                )
+                            except Exception as ce:
+                                logger.warning(f"[SHADOW-PROBE-CACHE] Cache failed: {ce}")
                     except Exception as e:
                         logger.warning(f"[SHADOW-PROBE] Failed: {e}")
 
@@ -1509,33 +1583,88 @@ cluster_id,
     # PREFETCH PHASE DETERMINATION
     # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-    def _get_prefetch_phase(self) -> PrefetchPhase:
-        """
-        Determine current prefetch phase based on query count.
+    def _get_system_state(self) -> Dict:
+        """Compute system state signals for state-driven phase transitions.
+
+        Per state-driven phase design: phase transitions are determined by
+        anchor system maturity and gate calibration progress, not hardcoded
+        query counts. This makes the system self-correcting — static workloads
+        (NFCorpus) that never form anchors stay in warmup, while session
+        workloads (QReCC) transition to steady quickly.
 
         Returns:
-            PrefetchPhase enum value
+            Dict with anchor_count, strong_count, markov_sparsity,
+            gate_outcomes, fill_rate, phase, calibration_phase.
         """
-        if self.query_count <= COLD_START_QUERIES:
+        anchor_count = len(self.anchor_system.anchors)
+        strong_anchors = self.anchor_system.get_strong_anchors()
+        strong_count = len(strong_anchors)
+        markov_stats = self.anchor_system.markov.get_stats()
+        markov_sparsity = markov_stats.get("sparsity", 1.0)
+        gate_outcomes = self._hybrid_gate.adaptive_threshold._query_count
+        dynamic_stats = self.local_vdb.get_dynamic_stats()
+        fill_rate = dynamic_stats["current_size"] / max(dynamic_stats["capacity"], 1)
+
+        return {
+            "anchor_count": anchor_count,
+            "strong_count": strong_count,
+            "markov_sparsity": markov_sparsity,
+            "gate_outcomes": gate_outcomes,
+            "fill_rate": fill_rate,
+        }
+
+    def _get_prefetch_phase(self) -> PrefetchPhase:
+        """Determine prefetch phase based on anchor count (decoupled from type).
+
+        Per Bug 8 fix: Decoupled from anchor type to break circular dependency.
+        The old design used strong_count and markov_sparsity, but with a high
+        gate threshold (0.90), anchors accumulate more misses than hits → stay
+        WEAK → strong_count stays 0 → system stuck in WARMUP → lower quality.
+
+        New design uses anchor_count only:
+          - COLD_START: No anchors yet. Pure exploration.
+          - WARMUP: 1-4 anchors. Medium exploration.
+          - STEADY_STATE: ≥5 anchors. Low noise, exploit known paths.
+
+        This is self-correcting:
+          - NFCorpus (static): 1 anchor → stays in WARMUP → correct
+          - QReCC (session): 10-12 anchors → transitions to STEADY by ~Q10
+        """
+        state = self._get_system_state()
+        anchor_count = state["anchor_count"]
+
+        if anchor_count == 0:
             return PrefetchPhase.COLD_START
-        elif self.query_count <= WARMUP_QUERIES:
+        elif anchor_count < 5:
             return PrefetchPhase.WARMUP
         else:
             return PrefetchPhase.STEADY_STATE
 
     def _get_calibration_phase(self) -> str:
-        """Determine calibration phase based on query count.
+        """Determine calibration phase based on query count (Fix C).
 
-        Per Phase 5.7: The gate's adaptive threshold needs cloud ground truth
-        to calibrate. Without periodic probes, the threshold stays at 0.70
-        forever (the NFCorpus problem).
+        Per Fix C: Reverted from gate_outcomes to query-count for calibration.
+        The gate_outcomes-based design (Bug 8 fix) broke the circular dependency
+        but changed the calibration trajectory, causing -1.85% nDCG gap vs
+        consensus. The consensus run used query-count calibration which probed
+        cloud more aggressively early on (Q1-5 = every query), producing better
+        gate calibration → better anchor outcomes → better Markov predictions
+        → better T2 content.
 
-        Returns:
-            "cold", "warmup", or "steady"
+        Query-count is exogenous (always increases), so there's no circular
+        dependency with gate outcomes. The prefetch phase remains anchor_count
+        (also no circular dependency).
+
+        Thresholds match consensus:
+          - cold: Q1-Q5. Probe every query to seed threshold.
+          - warmup: Q6-Q20. Probe every 5th query.
+          - steady: Q21+. Probe every 10th query.
         """
-        if self.query_count <= CALIBRATION_COLD_QUERIES:
+        q = self.query_count
+
+        if q < 5:
             return "cold"
-        elif self.query_count <= CALIBRATION_WARMUP_QUERIES:
+        elif q < 20:
             return "warmup"
         else:
             return "steady"
@@ -1543,11 +1672,8 @@ cluster_id,
     def _should_shadow_probe(self) -> bool:
         """Determine if this query should shadow-probe cloud for calibration.
 
-        Per Phase 5.7: Periodic cloud probes feed the adaptive threshold with
-        ground truth. The interval varies by phase:
-          - Cold (Q1-Q5):   every query (interval=1)
-          - Warmup (Q6-Q20): every 5th query
-          - Steady (Q21+):   every 10th query
+        Per state-driven phase design: probe intervals are determined by
+        calibration phase, which is now state-driven rather than query-count-driven.
 
         Returns:
             True if this query should probe cloud for calibration.
@@ -1560,15 +1686,9 @@ cluster_id,
         else:
             interval = CALIBRATION_PROBE_INTERVAL_STEADY
 
-        # Phase-relative query count for interval calculation
-        if phase == "cold":
-            phase_query = self.query_count
-        elif phase == "warmup":
-            phase_query = self.query_count - CALIBRATION_COLD_QUERIES
-        else:
-            phase_query = self.query_count - CALIBRATION_WARMUP_QUERIES
-
-        return phase_query % interval == 0
+        # Use query_count for interval calculation (state determines phase,
+        # but we still need a monotonically increasing counter for intervals)
+        return self.query_count % interval == 0
 
     def _cache_neighborhood_to_tier2(
         self,

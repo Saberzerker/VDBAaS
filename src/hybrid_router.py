@@ -116,11 +116,18 @@ class HybridRouter:
         self.query_count = 0
         self.prefetch_cache_hits = 0
         self.prefetch_cache_misses = 0
-        self._predictions_matched = 0  # per §19.1: geometric prediction accuracy
+        self._predictions_matched = 0  # per §19.1: geometric prediction accuracy (deprecated, kept for metrics compat)
         self._tier2_serves = 0  # per §19.1: Tier 2 serve counter
         self._prefetch_futures: List[concurrent.futures.Future] = []
         self._prefetch_futures_lock = threading.Lock()
         self._warm_seeded = False  # One-time Q1 warm-seed flag
+
+        # Per prefetch quality audit: track which vectors were admitted by
+        # which source (reactive vs prefetch) and which anchors, and which
+        # T2 vectors appear in final top-k results. Post-hoc analysis joins
+        # these logs to compute 5-turn reuse rates per anchor.
+        self.prefetch_admission_log: List[Dict] = []
+        self.reuse_log: List[Dict] = []
 
         # Per Phase 5: BM25+cosine hybrid gate replaces cross-encoder.
         # The cross-encoder added 90ms latency and rejected 96.7% of local
@@ -230,6 +237,25 @@ class HybridRouter:
         result["dynamic_size_after"] = int(dynamic_stats["current_size"])
         result["dynamic_capacity"] = int(dynamic_stats["capacity"])
         result["dynamic_fill_rate_after"] = float(dynamic_stats.get("fill_rate", 0.0))
+
+        # Per prefetch quality audit: log which T2 IDs appear in final top-k.
+        # This enables post-hoc reuse rate analysis: for each admitted vector,
+        # did it appear in a future query's top-k within a 5-turn window?
+        final_ids = result.get("ids", [])
+        if final_ids:
+            t2_ids_in_topk = []
+            for rid in final_ids:
+                rid_str = str(rid)
+                if self.local_vdb.has_dynamic_id(rid_str):
+                    t2_ids_in_topk.append(rid_str)
+            self.reuse_log.append({
+                "query_id": result.get("query_id", ""),
+                "turn": self.query_count,
+                "topk_ids": [str(rid) for rid in final_ids],
+                "t2_ids_in_topk": t2_ids_in_topk,
+                "source": result.get("source", ""),
+            })
+
         return result
 
     def set_doc_texts(self, doc_texts: Dict[str, str]) -> None:
@@ -310,6 +336,9 @@ class HybridRouter:
         self.query_count += 1
         start_time = time.time()
 
+        # Per prefetch quality audit: store query_id for async prefetch logging
+        self._current_query_id = query_id
+
         # Per query-count exponential decay: update anchor system's global counter
         self.anchor_system.global_query_count = self.query_count
 
@@ -370,36 +399,10 @@ class HybridRouter:
         # STEP 1: Check Anchor Prediction Match
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-        prediction_match = self.anchor_system.check_prediction_match(
-            query_vector, query_id, query_number=self.query_count
-        )
-
-        if prediction_match:
-            pred_id, source_anchor_id, similarity = prediction_match
-            # Per Option A: RE-ENABLE targeted strengthen on prediction hit (V2 proven).
-            # V2 had strengthen_anchor(reward=1.0) here and scored 0.627 nDCG@5.
-            # V5 disabled this (diagnostic only) and regressed to 0.538.
-            self.anchor_system.strengthen_anchor(source_anchor_id, reward=1.0)
-            if self.metrics:
-                self.metrics.log_prediction_hit()
-            result["prediction_hit"] = True
-            result["source_anchor_id"] = source_anchor_id
-            result["prediction_similarity"] = similarity
-            logger.info(
-                f"[ROUTER] 🎯 PREDICTION HIT! Anchor #{source_anchor_id} "
-                f"(sim={similarity:.3f})"
-            )
-        else:
-            result["prediction_hit"] = False
-
-        # Per Option A: expire predictions but do NOT weaken anchors.
-        # Prediction expiry is not a signal that the anchor is bad —
-        # it just means no query matched that prediction vector.
-        expired_anchor_ids = self.anchor_system.expire_predictions(self.query_count)
-        if self.metrics:
-            for _ in expired_anchor_ids:
-                self.metrics.log_prediction_miss()
-        result["expired_prediction_anchors"] = len(expired_anchor_ids)
+        # Per consensus: prediction horizon tracking removed. Predictions are
+        # materialized into T2 vectors; T2 admission/eviction handles lifecycle.
+        # Anchor reinforcement comes from absorption (update_anchor) and
+        # broadcast signals, not prediction matching.
 
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         # STEP 2: Semantic Clustering
@@ -480,9 +483,8 @@ class HybridRouter:
                 query_vector,
                 query_id,
                 query_text,
-                cluster_id,
-                prediction_match,
-                result,
+cluster_id,
+                 result,
                 start_time,
                 total_local_latency,
                 k,
@@ -499,7 +501,7 @@ class HybridRouter:
             result["prefetch_trigger"] = "proactive"
             _pf_anchor_id, _pf_predictions = self._predict(
                 query_vector, query_id, query_text,
-                cluster_id, prediction_match,
+                cluster_id,
             )
             result["prefetch_anchor_id"] = _pf_anchor_id
             result["prefetch_predictions_generated"] = len(_pf_predictions)
@@ -812,7 +814,6 @@ class HybridRouter:
         query_id: str,
         query_text: str,
         cluster_id: int,
-        prediction_match: Optional[Tuple],
         result: Dict,
         start_time: float,
         total_local_latency: float,
@@ -857,12 +858,13 @@ class HybridRouter:
                 )
                 warm_seed_cloud_result = (ws_cloud_ids, ws_cloud_scores, ws_latency)
                 if ws_cloud_ids:
-                    # Per warm-seed: cache top-5 cloud results to Tier 2
-                    ws_scores = [float(s) for s in ws_cloud_scores[:5]]
-                    ws_ids = [str(cid) for cid in ws_cloud_ids[:5]]
+                    # Per warm-seed: cache top-3 cloud results to Tier 2
+                    ws_scores = [float(s) for s in ws_cloud_scores[:3]]
+                    ws_ids = [str(cid) for cid in ws_cloud_ids[:3]]
                     cache_diag = self._cache_neighborhood_to_tier2(
-                        ws_ids, ws_scores, query_vector, cluster_id,
-                        bypass_neighborhood=True,  # Per Bug 5: warm-seed bypasses neighborhood
+                        cache_ids[:3], cache_scores[:3],
+                        query_vector, cluster_id,
+                        bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
                         source_anchor_id=None,  # Warm-seed runs before anchor matching — no anchor yet
                     )
                     warm_seeded_count = cache_diag.get("cache_admitted_count", 0)
@@ -1070,7 +1072,7 @@ class HybridRouter:
                         cache_scores.append(float(score))
                 if cache_ids:
                     cache_diag = self._cache_neighborhood_to_tier2(
-                        cache_ids[:5], cache_scores[:5],
+                        cache_ids[:3], cache_scores[:3],
                         query_vector, cluster_id,
                         bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
                         source_anchor_id=matching_anchor_id,
@@ -1115,7 +1117,7 @@ class HybridRouter:
             if self.prefetch_enabled:
                 anchor_id, predictions = self._predict(
                     query_vector, query_id, query_text,
-                    cluster_id, prediction_match,
+                    cluster_id,
                 )
                 self._prefetch_executor.submit(
                     self._prefetch,
@@ -1229,7 +1231,7 @@ class HybridRouter:
             if self.prefetch_enabled:
                 anchor_id, predictions = self._predict(
                     query_vector, query_id, query_text,
-                    cluster_id, prediction_match,
+                    cluster_id,
                 )
                 self._prefetch_executor.submit(
                     self._prefetch,
@@ -1334,8 +1336,8 @@ class HybridRouter:
 
             if cache_ids:
                 cache_diag = self._cache_neighborhood_to_tier2(
-                    cache_ids[:5],
-                    cache_scores[:5],
+                    cache_ids[:3],
+                    cache_scores[:3],
                     query_vector,
                     cluster_id,
                     bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
@@ -1348,7 +1350,7 @@ class HybridRouter:
         if self.prefetch_enabled:
             anchor_id, predictions = self._predict(
                 query_vector, query_id, query_text,
-                cluster_id, prediction_match,
+                cluster_id,
             )
             self._prefetch_executor.submit(
                 self._prefetch,
@@ -1664,6 +1666,17 @@ class HybridRouter:
                     diagnostics["cache_evicted_count"] += admit_diag.get("cache_evicted_count", 0)
                     diagnostics["cache_neighborhood_skip_count"] += admit_diag.get("cache_duplicate_skip_count", 0)
                     diagnostics["cache_insert_failed_count"] += admit_diag.get("cache_insert_failed_count", 0)
+
+                    # Per prefetch quality audit: log reactive admission
+                    if admit_diag.get("cache_admitted_count", 0) > 0:
+                        self.prefetch_admission_log.append({
+                            "query_id": getattr(self, '_current_query_id', ''),
+                            "turn": self.query_count,
+                            "doc_id": str(doc_id),
+                            "admission_type": "reactive",
+                            "anchor_id": source_anchor_id,
+                            "cloud_score": float(score),
+                        })
                 except Exception as e:
                     diagnostics["cache_insert_failed_count"] += 1
                     logger.warning(f"[CACHE] Failed to cache {doc_id}: {e}")
@@ -1693,16 +1706,14 @@ class HybridRouter:
         query_id: str,
         query_text: str,
         cluster_id: int,
-        prediction_match: Optional[Tuple],
-    ) -> Tuple[int, List[np.ndarray]]:
+        ) -> Tuple[int, List[np.ndarray]]:
         """Per §22 Step 5: Prediction phase — create anchor, generate trajectory.
 
         This is the FAST, LOCAL part. It runs synchronously on the query path
         and returns (anchor_id, prediction_vectors) for the prefetch phase.
 
-        Based on: Anchor-and-momentum policy (THEORY.md §19). Prediction
-        accuracy is measured by check_prediction_match on the NEXT query,
-        giving us a clean prediction_hit / prediction_yield metric.
+        Per consensus: always uses generate_predictions() (Markov-driven).
+        No phase-based bypass. No prediction horizon tracking.
 
         Returns:
             (anchor_id, prediction_vectors) — anchor_id for tracking,
@@ -1721,7 +1732,7 @@ class HybridRouter:
             self.anchor_system.update_anchor(matching_anchor, query_vector)
             anchor_id = matching_anchor
         else:
-            parent_anchor_id = prediction_match[1] if prediction_match else None
+            parent_anchor_id = None
             anchor_id = self.anchor_system.create_anchor(
                 query_vector=query_vector,
                 query_id=query_id,
@@ -1730,48 +1741,25 @@ class HybridRouter:
                 query_num=self.query_count,
             )
 
-        # Determine phase and generate predictions
-        phase = self._get_prefetch_phase()
+        # Per consensus: always use generate_predictions() (Markov-driven).
+        # No phase-based bypass. Prediction count and noise scale are
+        # continuous functions of anchor system state, not query count.
+        n_anchors = len(self.anchor_system.anchors)
+        n_strong = len(self.anchor_system.get_strong_anchors())
 
-        if phase == PrefetchPhase.COLD_START:
-            predictions = self.anchor_system.generate_predictions(
-                anchor_id=anchor_id,
-                centroid=None,
-                count=5,
-                noise_scale=NOISE_SCALE_COLD,
-                query_num=self.query_count,
-            )
-        elif phase == PrefetchPhase.WARMUP:
-            centroid = self.semantic_cache.get_centroid(cluster_id)
-            predictions = self.anchor_system.generate_predictions(
-                anchor_id=anchor_id,
-                centroid=centroid,
-                count=10,
-                noise_scale=NOISE_SCALE_WARMUP,
-                query_num=self.query_count,
-            )
-        else:  # STEADY_STATE
-            strong_anchors = self.anchor_system.get_strong_anchors()
-            if not strong_anchors:
-                strong_anchors = [self.anchor_system.anchors.get(anchor_id)]
-            predictions = []
-            for anchor in strong_anchors[:3]:
-                pred_vec = self.anchor_system.generate_trajectory_prediction(
-                    query_vector,
-                    anchor.centroid if hasattr(anchor, "centroid") else anchor.vector,
-                    momentum=0.9,
-                )
-                predictions.append(pred_vec)
+        # Continuous prediction count: 3 when few anchors, up to 10 when many
+        prediction_count = max(3, min(10, n_anchors))
+        # Continuous noise scale: high when few anchors (exploration),
+        # low when many anchors (exploitation)
+        noise_scale = max(0.05, 0.30 - 0.025 * n_anchors)
 
-        # Per Fix 2 (A3): register predictions synchronously so they are
-        # visible to check_prediction_match() on the VERY NEXT query.
-        # Previously this ran inside async _prefetch(), causing a 1-query lag
-        # where predictions were invisible to matching. register_prediction()
-        # is a dict insert (~nanoseconds), safe on sync path.
-        for pred_vec in predictions:
-            self.anchor_system.register_prediction(
-                pred_vec, anchor_id, created_query_num=self.query_count
-            )
+        predictions = self.anchor_system.generate_predictions(
+            anchor_id=anchor_id,
+            centroid=self.semantic_cache.get_centroid(cluster_id),
+            count=prediction_count,
+            noise_scale=noise_scale,
+            query_num=self.query_count,
+        )
 
         return anchor_id, predictions
 
@@ -1886,6 +1874,17 @@ class HybridRouter:
                         dynamic_stats["current_size"] = (
                             self.local_vdb.get_dynamic_count()
                         )
+
+                        # Per prefetch quality audit: log predictive admission
+                        if admit_diag.get("cache_admitted_count", 0) > 0:
+                            self.prefetch_admission_log.append({
+                                "query_id": getattr(self, '_current_query_id', ''),
+                                "turn": self.query_count,
+                                "doc_id": str(doc_id),
+                                "admission_type": "predictive",
+                                "anchor_id": anchor_id,
+                                "cloud_score": None,  # prefetch doesn't have per-doc score
+                            })
 
             except Exception as e:
                 logger.error(f"[PREFETCH] Batch fetch failed: {e}")

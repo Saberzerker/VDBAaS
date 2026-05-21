@@ -47,13 +47,15 @@ import numpy as np
 
 from src.config import (
     ANCHOR_SIGNAL_SCALE,
-    PREDICTION_SIMILARITY_THRESHOLD,
     PREFETCH_K,
 )
 from src.markov_transitions import MarkovTransitionMatrix
 
 logger = logging.getLogger(__name__)
-PREDICTION_HORIZON_QUERIES = 3
+# Per consensus: prediction horizon removed. Predictions are materialized
+# into T2 vectors; T2 admission/eviction handles the lifecycle. No need for
+# separate prediction tracking. Anchor reinforcement comes from absorption
+# (update_anchor) and broadcast signals, not prediction matching.
 MIN_ANCHOR_ATTEMPTS = 20
 MEDIUM_ANCHOR_HIT_RATE = 0.10
 STRONG_ANCHOR_HIT_RATE = 0.25
@@ -145,17 +147,6 @@ class Anchor:
         return self.centroid
 
 
-@dataclass
-class PendingPrediction:
-    """Tracks a prediction until it matches or expires."""
-
-    id: int
-    vector: np.ndarray
-    anchor_id: int
-    created_query_num: int
-    expiry_query_num: int
-
-
 class AnchorSystem:
     """
     Manages anchor graph with centroid+radius basins and query-count decay.
@@ -164,17 +155,19 @@ class AnchorSystem:
     1. create_anchor() - Create new semantic basin, update parent
     2. update_anchor() - Absorb query vector into existing anchor
     3. belongs_to() - Check if query falls within anchor's basin
-    4. generate_predictions() - Centroid-guided noise (placeholder for Markov)
-    5. check_prediction_match() - Did we predict correctly?
-    6. strengthen_anchor() - Reward correct predictions
-    7. decay_anchors_by_query_count() - Query-count exponential decay
+    4. generate_predictions() - Markov-driven prediction vectors
+    5. strengthen_anchor() - Reward correct predictions
+    6. decay_anchors_by_query_count() - Query-count exponential decay
+
+    Per consensus: prediction horizon tracking removed. Predictions are
+    materialized into T2 vectors; T2 admission/eviction handles lifecycle.
+    Anchor reinforcement comes from absorption (update_anchor) and broadcast
+    signals, not prediction matching.
     """
 
     def __init__(self):
         self.anchors: Dict[int, Anchor] = {}
         self.anchor_counter = 0
-        self.active_predictions: Dict[int, PendingPrediction] = {}
-        self.prediction_counter = 0
         self.global_query_count = 0
         self.lock = threading.Lock()
 
@@ -184,10 +177,6 @@ class AnchorSystem:
         # Per radius cap: maximum basin radius (prevents single mega-anchor)
         # Overridden by configure_from_corpus_shape() from corpus inter-query distances
         self._max_radius = DEFAULT_MAX_RADIUS
-
-        # Per check #7: prediction matching threshold, corpus-adaptive.
-        # Default from config; overridden by configure_from_corpus_shape().
-        self._prediction_threshold = PREDICTION_SIMILARITY_THRESHOLD
 
         # Per Phase 3: Markov transition matrix for anchor prediction
         self.markov = MarkovTransitionMatrix()
@@ -288,12 +277,12 @@ class AnchorSystem:
 
             if within_dists:
                 within_dists = np.array(within_dists)
-                # Per anchor policy: P50 creates ~20-30 topic-level anchors
-                # instead of P75's 7-8 mega-basins. P75 absorbs parallel moves
-                # (same topic, different aspect) into one anchor, which defeats
-                # the purpose of anchor-driven T2 prefetch.
+                # Per consensus: P25 creates ~30-40 specific anchors per session.
+                # P50 created ~20-30 anchors that were too broad (generic centroids).
+                # P25 creates tighter basins that capture subtopic structure,
+                # giving Markov transitions more states to work with.
                 # Based on: Bruhn & Zaragoza 2004; Han 2004 query reformulation types.
-                epsilon = float(np.percentile(within_dists, 50))
+                epsilon = float(np.percentile(within_dists, 25))
                 epsilon = max(epsilon, 0.02)  # floor at 0.02
                 self.set_epsilon(epsilon)
                 # Per mega-anchor fix: max_radius from within-session P95.
@@ -366,17 +355,6 @@ class AnchorSystem:
         elif self._max_radius == _DEFAULT_MAX_RADIUS:
             logger.warning(
                 "[ANCHORS] No query-corpus distances for max_radius, using default"
-            )
-
-        # --- Prediction threshold from query-T1 similarity distribution ---
-        if query_corpus_distances is not None and len(query_corpus_distances) > 0:
-            q_corpus_sim = 1.0 - query_corpus_distances
-            pred_threshold = float(np.percentile(q_corpus_sim, 25))
-            pred_threshold = max(0.70, min(pred_threshold, 0.95))
-            self._prediction_threshold = pred_threshold
-            logger.info(
-                f"[ANCHORS] Prediction threshold set to {pred_threshold:.4f} "
-                f"(p25 of query-T1 sim, was {PREDICTION_SIMILARITY_THRESHOLD})"
             )
 
     # ═══════════════════════════════════════════════════════════
@@ -720,96 +698,6 @@ class AnchorSystem:
             pred = pred / norm
         return pred
 
-    def register_prediction(
-        self,
-        prediction_vector: np.ndarray,
-        anchor_id: int,
-        created_query_num: int,
-        horizon_queries: int = PREDICTION_HORIZON_QUERIES,
-    ):
-        """Register prediction for future matching. Thread-safe via self.lock."""
-        with self.lock:
-            pred_id = self.prediction_counter
-            self.prediction_counter += 1
-
-            self.active_predictions[pred_id] = PendingPrediction(
-                id=pred_id,
-                vector=prediction_vector.copy(),
-                anchor_id=anchor_id,
-                created_query_num=created_query_num,
-                expiry_query_num=created_query_num + horizon_queries,
-            )
-
-        logger.debug(
-            f"[PREDICTIONS] Registered prediction #{pred_id} from Anchor #{anchor_id}"
-        )
-
-    # ═══════════════════════════════════════════════════════════
-    # PREDICTION MATCHING
-    # ═══════════════════════════════════════════════════════════
-
-    def check_prediction_match(
-        self,
-        query_vector: np.ndarray,
-        query_id: str,
-        query_number: Optional[int] = None,
-    ) -> Optional[Tuple[int, int, float]]:
-        """Check if query matches any active predictions. Thread-safe via self.lock."""
-        with self.lock:
-            if not self.active_predictions:
-                return None
-
-            best_similarity = 0.0
-            best_pred_id = None
-            best_anchor_id = None
-
-            for pred_id, pending in list(self.active_predictions.items()):
-                if query_number is not None and pending.expiry_query_num < query_number:
-                    continue
-
-                similarity = self._cosine_similarity(query_vector, pending.vector)
-
-                if similarity > best_similarity:
-                    best_similarity = similarity
-                    best_pred_id = pred_id
-                    best_anchor_id = pending.anchor_id
-
-            if best_similarity >= self._prediction_threshold:
-                logger.info(
-                    f"[MATCH] Query matched prediction #{best_pred_id} "
-                    f"from Anchor #{best_anchor_id} (sim={best_similarity:.3f})"
-                )
-                del self.active_predictions[best_pred_id]
-                return best_pred_id, best_anchor_id, best_similarity
-
-        return None
-
-    def expire_predictions(self, current_query_num: int) -> List[int]:
-        """Expire stale predictions. Thread-safe.
-
-        Per B1: prediction expiry does NOT weaken anchors. The prediction's
-        value is in prefetching vectors into T2, not in exact vector matching.
-        Anchor confidence is updated via absorption reward and gate feedback.
-        """
-        with self.lock:
-            expired_ids = [
-                pred_id
-                for pred_id, pending in list(self.active_predictions.items())
-                if pending.expiry_query_num <= current_query_num
-            ]
-            if not expired_ids:
-                return []
-
-            for pred_id in expired_ids:
-                self.active_predictions.pop(pred_id, None)
-
-        if expired_ids:
-            logger.debug(
-                f"[PREDICTIONS] Expired {len(expired_ids)} predictions"
-            )
-
-        return expired_ids
-
     # ═══════════════════════════════════════════════════════════
     # REINFORCEMENT (STRENGTHEN/WEAKEN)
     # ═══════════════════════════════════════════════════════════
@@ -1073,10 +961,9 @@ class AnchorSystem:
 
         with self.lock:
             for anchor_id, anchor in self.anchors.items():
-                # Per Bug #3: only decay anchors with recent misses
-                if anchor.misses == 0:
-                    continue  # No misses — don't decay
-
+                # Per consensus: decay ALL anchors every query.
+                # Decay is constant downward pressure; hits/absorptions fight back.
+                # Removing the misses==0 skip that prevented idle anchors from decaying.
                 delta_q = current_query_num - anchor.last_access_query_num
                 if delta_q <= 0:
                     continue
@@ -1180,7 +1067,7 @@ class AnchorSystem:
         if not self.anchors:
             return {
                 "total_anchors": 0,
-                "active_predictions": 0,
+                "active_predictions": 0,  # Per consensus: prediction tracking removed
                 "anchor_types": {},
                 "avg_strength": 0.0,
                 "prediction_accuracy": 0.0,
@@ -1207,7 +1094,7 @@ class AnchorSystem:
 
         return {
             "total_anchors": n,
-            "active_predictions": len(self.active_predictions),
+            "active_predictions": 0,  # Per consensus: prediction tracking removed
             "anchor_types": type_counts,
             "avg_strength": total_strength / n,
             "max_strength": max(a.strength for a in self.anchors.values()),
@@ -1218,7 +1105,7 @@ class AnchorSystem:
             "avg_radius": total_radius / n,
             "epsilon": self._epsilon,
             "max_radius": self._max_radius,
-            "prediction_threshold": self._prediction_threshold,
+            "prediction_threshold": "removed",  # Per consensus: prediction tracking removed
             "markov": self.markov.get_stats(),
             "option_a_hit_reward": ANCHOR_HIT_REWARD,
             "option_a_miss_penalty": ANCHOR_MISS_PENALTY,
@@ -1305,7 +1192,7 @@ class AnchorSystem:
             "max_radius": float(self._max_radius),
             "anchors": anchor_data,
             "markov": markov_stats,
-            "active_predictions": len(self.active_predictions),
+            "active_predictions": 0,  # Per consensus: prediction tracking removed
         }
 
         with open(log_path, "a") as f:

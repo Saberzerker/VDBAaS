@@ -1,0 +1,570 @@
+﻿    def _search_cloud_only(
+        self,
+        query_vector: np.ndarray,
+        result: Dict,
+        start_time: float,
+        k: int,
+    ) -> Dict:
+        """Pure cloud baseline without local search or prefetch."""
+        cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
+            query_vector, k
+        )
+        total_time = (time.time() - start_time) * 1000
+        if cloud_scores:
+            self._update_adaptive_threshold(float(cloud_scores[0]))
+        result.update(
+            {
+                "ids": cloud_ids,
+                "scores": cloud_scores,
+                "source": "tier3_cloud",
+                "latency_ms": total_time,
+                "tier3_latency_ms": cloud_latency_ms,
+                "confidence": cloud_scores[0] if cloud_scores else 0.0,
+            }
+        )
+        if self.metrics:
+            self.metrics.record_query(
+                source="tier3_cloud",
+                latency_ms=cloud_latency_ms,
+                prefetch_fetched=0,
+                prefetch_skipped=0,
+            )
+        return self._finalize_result(result)
+
+    def _search_t1_plus_cloud(
+        self,
+        query_vector: np.ndarray,
+        result: Dict,
+        start_time: float,
+        k: int,
+    ) -> Dict:
+        """T1-first baseline: check permanent layer, fall back to cloud.
+
+        Measures the contribution of T1 caching alone. No T2, no anchors,
+        no prefetch, no gate. Pure Tier 1 lookup + cloud fallback.
+
+        Based on: simple cache-aside pattern ΓÇö if cached (T1), serve locally
+        at ~0.1ms; if not, serve from cloud at ~120ms. Shows latency savings
+        from having even a small permanent cache.
+        """
+        # Step 1: Check T1 (permanent layer only)
+        t1_search_start = time.time()
+        t1_ids, t1_scores = self.local_vdb.search_permanent(query_vector, k)
+        t1_latency = (time.time() - t1_search_start) * 1000
+        total_time = (time.time() - start_time) * 1000
+
+        if t1_ids and t1_scores and t1_scores[0] > 0.90:
+            # T1 hit ΓÇö serve locally
+            result.update({
+                "ids": t1_ids,
+                "scores": t1_scores,
+                "source": "tier1_permanent",
+                "latency_ms": total_time,
+                "tier1_latency_ms": t1_latency,
+                "confidence": float(t1_scores[0]),
+            })
+            if self.metrics:
+                self.metrics.record_query(
+                    source="tier1_permanent",
+                    latency_ms=t1_latency,
+                    prefetch_fetched=0,
+                    prefetch_skipped=0,
+                )
+            return self._finalize_result(result)
+
+        # Step 2: T1 miss ΓÇö fall back to cloud
+        cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
+            query_vector, k
+        )
+        total_time = (time.time() - start_time) * 1000
+
+        result.update({
+            "ids": cloud_ids,
+            "scores": cloud_scores,
+            "source": "tier3_cloud",
+            "latency_ms": total_time,
+            "tier3_latency_ms": cloud_latency_ms,
+            "confidence": float(cloud_scores[0]) if cloud_scores else 0.0,
+            "t1_checked": True,
+            "t1_hit": False,
+        })
+        if self.metrics:
+            self.metrics.record_query(
+                source="tier3_cloud",
+                latency_ms=cloud_latency_ms,
+                prefetch_fetched=0,
+                prefetch_skipped=0,
+            )
+        return self._finalize_result(result)
+
+    def _search_local_only(
+        self,
+        all_local_results: List[Dict],
+        result: Dict,
+        start_time: float,
+        total_local_latency: float,
+        k: int,
+    ) -> Dict:
+        """Return the best purely local result set without relabeling it as offline."""
+        total_time = (time.time() - start_time) * 1000
+        top_k = all_local_results[:k]
+        result_ids = [r["id"] for r in top_k]
+        result_scores = [float(r["score"]) for r in top_k]
+
+        if top_k:
+            best_result = top_k[0]
+            source = best_result["tier"]
+            best_local_distance = float(best_result["score"])
+            confidence = self._distance_to_similarity(best_local_distance)
+            result["best_local_tier"] = source
+            result["best_local_distance"] = best_local_distance
+            result["best_local_similarity"] = confidence
+        else:
+            source = "local_only_empty"
+            confidence = 0.0
+
+        result.update(
+            {
+                "ids": result_ids,
+                "scores": result_scores,
+                "source": source,
+                "latency_ms": total_time,
+                "confidence": confidence,
+                "local_confident_hit": confidence >= LOCAL_CONFIDENCE_THRESHOLD,
+            }
+        )
+
+        if self.metrics:
+            self.metrics.record_query(
+                source=source,
+                latency_ms=total_local_latency,
+                prefetch_fetched=0,
+                prefetch_skipped=0,
+            )
+
+        return self._finalize_result(result)
+
+    # ├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É
+    # PREFETCH PHASE DETERMINATION
+    # ├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É├óΓÇó┬É
+
+    def _get_prefetch_phase(self) -> PrefetchPhase:
+        """
+        Determine current prefetch phase based on query count.
+
+        Returns:
+            PrefetchPhase enum value
+        """
+        if self.query_count <= COLD_START_QUERIES:
+            return PrefetchPhase.COLD_START
+        elif self.query_count <= WARMUP_QUERIES:
+            return PrefetchPhase.WARMUP
+        else:
+            return PrefetchPhase.STEADY_STATE
+
+    def _get_calibration_phase(self) -> str:
+        """Determine calibration phase based on query count.
+
+        Per Phase 5.7: The gate's adaptive threshold needs cloud ground truth
+        to calibrate. Without periodic probes, the threshold stays at 0.70
+        forever (the NFCorpus problem).
+
+        Returns:
+            "cold", "warmup", or "steady"
+        """
+        if self.query_count <= CALIBRATION_COLD_QUERIES:
+            return "cold"
+        elif self.query_count <= CALIBRATION_WARMUP_QUERIES:
+            return "warmup"
+        else:
+            return "steady"
+
+    def _should_shadow_probe(self) -> bool:
+        """Determine if this query should shadow-probe cloud for calibration.
+
+        Per Phase 5.7: Periodic cloud probes feed the adaptive threshold with
+        ground truth. The interval varies by phase:
+          - Cold (Q1-Q5):   every query (interval=1)
+          - Warmup (Q6-Q20): every 5th query
+          - Steady (Q21+):   every 10th query
+
+        Returns:
+            True if this query should probe cloud for calibration.
+        """
+        phase = self._get_calibration_phase()
+        if phase == "cold":
+            interval = CALIBRATION_PROBE_INTERVAL_COLD
+        elif phase == "warmup":
+            interval = CALIBRATION_PROBE_INTERVAL_WARMUP
+        else:
+            interval = CALIBRATION_PROBE_INTERVAL_STEADY
+
+        # Phase-relative query count for interval calculation
+        if phase == "cold":
+            phase_query = self.query_count
+        elif phase == "warmup":
+            phase_query = self.query_count - CALIBRATION_COLD_QUERIES
+        else:
+            phase_query = self.query_count - CALIBRATION_WARMUP_QUERIES
+
+        return phase_query % interval == 0
+
+    def _cache_neighborhood_to_tier2(
+        self,
+        cloud_ids: List[str],
+        cloud_scores: List[float],
+        query_vector: np.ndarray,
+        cluster_id: int,
+        *,
+        bypass_neighborhood: bool = True,  # Per Bug 5 fix: reactive cache bypasses neighborhood check
+    ) -> Dict[str, int]:
+        """
+        Cache semantic neighborhood to TIER 2 (dynamic space).
+
+        Per ┬º22 Step 1: Skip docs already in Tier 1 (wastes Tier 2 capacity ΓÇö
+        they're already locally available). Skip docs already in Tier 2 (exact
+        ID match). The neighborhood similarity check in admit_dynamic uses the
+        LOOSE admission threshold (0.85) per ┬º22 Step 1.5 / HAKES insight.
+
+        Per Bug 5 fix: reactive cache (cloud results the user actually saw)
+        bypasses the neighborhood check entirely (bypass_neighborhood=True).
+        These are confirmed-relevant documents ΓÇö exact-ID dedup is sufficient.
+        Predictive prefetch uses a higher threshold (0.95) to avoid near-duplicate
+        speculative fetches while still admitting diverse predictions.
+
+        Per ┬º22 Step 1.5: admission threshold is LOOSE (0.85) to let diverse
+        vectors into Tier 2. Search dedup uses TIGHT (0.98) to prevent
+        near-duplicate results to the user ΓÇö these are SEPARATE concerns.
+        """
+        diagnostics = {
+            "cache_admitted_count": 0,
+            "cache_evicted_count": 0,
+            "cache_id_skip_count": 0,           # Exact ID match in Tier 2
+            "cache_tier1_skip_count": 0,        # Doc in Tier 1 ΓÇö already local
+            "cache_neighborhood_skip_count": 0,  # Near-duplicate in Tier 2 (from admit_dynamic)
+            "cache_insert_failed_count": 0,
+        }
+        # Per Bug 5 fix: reactive cache bypasses neighborhood check.
+        # threshold=1.01 means cosine ΓëÑ 1.01 is impossible, so the check never fires.
+        # Only exact-ID dedup (has_dynamic_id, has_permanent_id) remains.
+        effective_threshold = 1.01 if bypass_neighborhood else NEIGHBORHOOD_THRESHOLD_ADMISSION
+
+        # Per Fix 3: collect candidates for batch vector fetch
+        candidates = []
+
+        for doc_id, score in zip(cloud_ids, cloud_scores):
+            try:
+                doc_id = str(doc_id)
+
+                # Per ┬º22 Step 1: skip if already in Tier 2 (exact ID match)
+                if self.local_vdb.has_dynamic_id(doc_id):
+                    diagnostics["cache_id_skip_count"] += 1
+                    continue
+
+                # Per ┬º22 Step 1: skip if already in Tier 1 (already locally available)
+                if self.local_vdb.has_permanent_id(doc_id):
+                    diagnostics["cache_tier1_skip_count"] += 1
+                    continue
+
+                # Collect for batch fetch
+                candidates.append((doc_id, score))
+
+            except Exception as e:
+                diagnostics["cache_insert_failed_count"] += 1
+                logger.warning(f"[CACHE] Failed to check {doc_id}: {e}")
+                continue
+
+        # Per Fix 3 (B1/B2/B5): batch fetch all candidate vectors in ONE
+        # cloud call instead of serial per-doc fetches (was ~250ms for 5 docs).
+        # get_vectors_by_ids() now returns vectors in input order (Fix 3).
+        if candidates:
+            candidate_ids = [c[0] for c in candidates]
+            vectors = self.cloud_vdb.get_vectors_by_ids(candidate_ids)
+
+            for (doc_id, score), vector in zip(candidates, vectors):
+                try:
+                    if vector is None:
+                        diagnostics["cache_insert_failed_count"] += 1
+                        continue
+
+                    admit_diag = self._admit_to_tier2(
+                        vector,
+                        doc_id,
+                        metadata={
+                            "source": "cloud_neighborhood",
+                            "cluster_id": cluster_id,
+                            "score": score,
+                            "weight": 2.0,
+                        },
+                        neighborhood_threshold=effective_threshold,
+                    )
+                    # Merge admit diagnostics, mapping neighborhood skips separately
+                    diagnostics["cache_admitted_count"] += admit_diag.get("cache_admitted_count", 0)
+                    diagnostics["cache_evicted_count"] += admit_diag.get("cache_evicted_count", 0)
+                    diagnostics["cache_neighborhood_skip_count"] += admit_diag.get("cache_duplicate_skip_count", 0)
+                    diagnostics["cache_insert_failed_count"] += admit_diag.get("cache_insert_failed_count", 0)
+                except Exception as e:
+                    diagnostics["cache_insert_failed_count"] += 1
+                    logger.warning(f"[CACHE] Failed to cache {doc_id}: {e}")
+                    continue
+
+        total_skipped = (
+            diagnostics["cache_id_skip_count"]
+            + diagnostics["cache_tier1_skip_count"]
+            + diagnostics["cache_neighborhood_skip_count"]
+        )
+        logger.info(
+            "[CACHE] Added %s to TIER 2 (evicted=%s, id_skip=%s, tier1_skip=%s, sim_skip=%s, failed=%s)",
+            diagnostics["cache_admitted_count"],
+            diagnostics["cache_evicted_count"],
+            diagnostics["cache_id_skip_count"],
+            diagnostics["cache_tier1_skip_count"],
+            diagnostics["cache_neighborhood_skip_count"],
+            diagnostics["cache_insert_failed_count"],
+        )
+        # Backward-compatible aggregate for metrics
+        diagnostics["cache_duplicate_skip_count"] = total_skipped
+        return diagnostics
+
+    def _predict(
+        self,
+        query_vector: np.ndarray,
+        query_id: str,
+        query_text: str,
+        cluster_id: int,
+        prediction_match: Optional[Tuple],
+    ) -> Tuple[int, List[np.ndarray]]:
+        """Per ┬º22 Step 5: Prediction phase ΓÇö create anchor, generate trajectory.
+
+        This is the FAST, LOCAL part. It runs synchronously on the query path
+        and returns (anchor_id, prediction_vectors) for the prefetch phase.
+
+        Based on: Anchor-and-momentum policy (THEORY.md ┬º19). Prediction
+        accuracy is measured by check_prediction_match on the NEXT query,
+        giving us a clean prediction_hit / prediction_yield metric.
+
+        Returns:
+            (anchor_id, prediction_vectors) ΓÇö anchor_id for tracking,
+            prediction_vectors for the prefetch phase to fetch from cloud.
+        """
+        # Per Fix 1 (A1/A2/A5): absorb-or-create anchor policy.
+        # find_matching_anchor() checks all existing basins and returns
+        # the tightest match. If found, update_anchor() absorbs the query
+        # into the existing basin (incremental centroid, radius growth).
+        # This replaces unconditional create_anchor() that produced one
+        # anchor per query (253 anchors for 323 queries, all WEAK, avg_radius=0.0).
+        # find_matching_anchor() records Markov transition internally;
+        # update_anchor() sees _last_anchor_id == anchor_id ΓåÆ no double-record.
+        matching_anchor = self.anchor_system.find_matching_anchor(query_vector)
+        if matching_anchor is not None:
+            self.anchor_system.update_anchor(matching_anchor, query_vector)
+            anchor_id = matching_anchor
+        else:
+            parent_anchor_id = prediction_match[1] if prediction_match else None
+            anchor_id = self.anchor_system.create_anchor(
+                query_vector=query_vector,
+                query_id=query_id,
+                query_text=query_text,
+                parent_anchor_id=parent_anchor_id,
+                query_num=self.query_count,
+            )
+
+        # Determine phase and generate predictions
+        phase = self._get_prefetch_phase()
+
+        if phase == PrefetchPhase.COLD_START:
+            predictions = self.anchor_system.generate_predictions(
+                anchor_id=anchor_id,
+                centroid=None,
+                count=5,
+                noise_scale=NOISE_SCALE_COLD,
+                query_num=self.query_count,
+            )
+        elif phase == PrefetchPhase.WARMUP:
+            centroid = self.semantic_cache.get_centroid(cluster_id)
+            predictions = self.anchor_system.generate_predictions(
+                anchor_id=anchor_id,
+                centroid=centroid,
+                count=10,
+                noise_scale=NOISE_SCALE_WARMUP,
+                query_num=self.query_count,
+            )
+        else:  # STEADY_STATE
+            strong_anchors = self.anchor_system.get_strong_anchors()
+            if not strong_anchors:
+                strong_anchors = [self.anchor_system.anchors.get(anchor_id)]
+            predictions = []
+            for anchor in strong_anchors[:3]:
+                pred_vec = self.anchor_system.generate_trajectory_prediction(
+                    query_vector,
+                    anchor.centroid if hasattr(anchor, "centroid") else anchor.vector,
+                    momentum=0.9,
+                )
+                predictions.append(pred_vec)
+
+        # Per Fix 2 (A3): register predictions synchronously so they are
+        # visible to check_prediction_match() on the VERY NEXT query.
+        # Previously this ran inside async _prefetch(), causing a 1-query lag
+        # where predictions were invisible to matching. register_prediction()
+        # is a dict insert (~nanoseconds), safe on sync path.
+        for pred_vec in predictions:
+            self.anchor_system.register_prediction(
+                pred_vec, anchor_id, created_query_num=self.query_count
+            )
+
+        return anchor_id, predictions
+
+    def _prefetch(
+        self,
+        query_vector: np.ndarray,
+        anchor_id: int,
+        predictions: List[np.ndarray],
+        cluster_id: int,
+    ):
+        """Per ┬º22 Step 5: Prefetch phase ΓÇö fetch from cloud, admit to Tier 2.
+
+        This is the SLOW, NETWORK part. It runs in the background and
+        should NOT block the query response. Prediction vectors come from
+        the _predict() phase.
+
+        Based on: Three-phase prefetch (cold start ΓåÆ warmup ΓåÆ steady state).
+        Each phase has different noise scales and prediction counts.
+        """
+        phase = self._get_prefetch_phase()
+        dynamic_stats = self.local_vdb.get_dynamic_stats()
+        space_available = dynamic_stats["capacity"] - dynamic_stats["current_size"]
+
+        if space_available <= 0:
+            logger.info("[PREFETCH] Tier 2 full, skipping prefetch")
+            return 0, 0
+
+        fetched = 0
+        skipped = 0
+
+        # Check which predictions are already in Tier 2 (cache hit)
+        predictions_to_fetch = []
+        for i, pred_vec in enumerate(predictions):
+            if self.local_vdb.exists_in_dynamic_neighborhood(
+                pred_vec, threshold=NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP
+            ):
+                skipped += 1
+            else:
+                predictions_to_fetch.append(pred_vec)
+
+        if not predictions_to_fetch:
+            logger.info("[PREFETCH] All predictions already cached!")
+            return fetched, skipped
+
+        # Per Fix 2 (A3): register_prediction moved to sync _predict().
+        # Predictions are already registered before this async method runs.
+
+        # Parallel cloud searches for prediction vectors
+        all_doc_ids = []
+        all_scores = []
+        max_workers = 5 if phase == PrefetchPhase.COLD_START else (
+            5 if phase == PrefetchPhase.WARMUP else 3
+        )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_pred = {
+                executor.submit(self.cloud_vdb.search, pred_vec, 3): (i, pred_vec)
+                for i, pred_vec in enumerate(predictions_to_fetch)
+            }
+
+            for future in concurrent.futures.as_completed(future_to_pred, timeout=10.0):
+                pred_idx, pred_vec = future_to_pred[future]
+                try:
+                    pred_ids, pred_scores, _ = future.result(timeout=2.0)
+                    all_doc_ids.extend(pred_ids)
+                    all_scores.extend(pred_scores)
+                except Exception as e:
+                    logger.warning(f"[PREFETCH] Prediction {pred_idx} failed: {e}")
+
+        # Batch fetch vectors from cloud and admit to Tier 2
+        if all_doc_ids:
+            try:
+                unique_ids = list(dict.fromkeys(all_doc_ids))
+                unique_ids = unique_ids[:space_available]
+
+                logger.info(f"[PREFETCH] Batch fetching {len(unique_ids)} vectors...")
+                vectors = self.cloud_vdb.get_vectors_by_ids(unique_ids)
+
+                if vectors and len(vectors) > 0:
+                    source_label = {
+                        PrefetchPhase.COLD_START: "cold_start_prefetch",
+                        PrefetchPhase.WARMUP: "warmup_prefetch",
+                        PrefetchPhase.STEADY_STATE: "steady_state_prefetch",
+                    }[phase]
+                    weight = {
+                        PrefetchPhase.COLD_START: 1.0,
+                        PrefetchPhase.WARMUP: 2.0,
+                        PrefetchPhase.STEADY_STATE: 5.0,
+                    }[phase]
+
+                    for doc_id, vector in zip(unique_ids, vectors):
+                        if vector is None:
+                            continue  # Per Fix 3: missing vector from batch
+                        if dynamic_stats["current_size"] >= dynamic_stats["capacity"]:
+                            break
+                        admit_diag = self._admit_to_tier2(
+                            vector,
+                            doc_id,
+                            metadata={
+                                "source": source_label,
+                                "anchor_id": anchor_id,
+                                "weight": weight,
+                            },
+                            # Per Bug 5 fix: raised from 0.85 to 0.95 for prefetch.
+                            # Predictive prefetch should still block near-duplicates
+                            # but allow diverse vectors. 0.95 blocks only near-exact
+                            # dupes, letting diverse predictions through.
+                            neighborhood_threshold=NEIGHBORHOOD_THRESHOLD_PREFETCH_ADMISSION,
+                        )
+                        fetched += admit_diag.get("cache_admitted_count", 0)
+                        skipped += admit_diag.get("cache_duplicate_skip_count", 0)
+                        dynamic_stats["current_size"] = (
+                            self.local_vdb.get_dynamic_count()
+                        )
+
+            except Exception as e:
+                logger.error(f"[PREFETCH] Batch fetch failed: {e}")
+
+        logger.info(
+            f"[PREFETCH] Phase={phase.value} fetched={fetched} skipped={skipped} "
+            f"tier2={dynamic_stats['current_size']}/{dynamic_stats['capacity']}"
+        )
+
+        # Per ┬º22 Step 5: update metrics from background prefetch
+        self.prefetch_cache_hits += skipped
+        self.prefetch_cache_misses += fetched
+        if self.metrics:
+            for _ in range(fetched):
+                self.metrics.log_prefetch_miss()
+            for _ in range(skipped):
+                self.metrics.log_prefetch_hit()
+
+        return fetched, skipped
+
+    def get_stats(self) -> Dict:
+        """Get comprehensive router statistics."""
+        total_prefetch = self.prefetch_cache_hits + self.prefetch_cache_misses
+        prefetch_hit_rate = (
+            self.prefetch_cache_hits / total_prefetch * 100 if total_prefetch > 0 else 0
+        )
+
+        return {
+            "total_queries": self.query_count,
+            "prefetch_cache_hit_rate": prefetch_hit_rate,
+            "tier1_permanent": self.local_vdb.get_permanent_stats(),
+            "tier2_dynamic": self.local_vdb.get_dynamic_stats(),
+            "anchor_system": self.anchor_system.get_anchor_stats(),
+            "metrics": self.metrics.get_summary(),
+        }
+
+    def shutdown(self):
+        """Cleanup resources on shutdown."""
+        logger.info("[ROUTER] Shutting down thread pools...")
+        self.wait_for_background_prefetch(timeout_s=5.0)
+        self._prefetch_executor.shutdown(wait=True)
+        self.tier_search_executor.shutdown(wait=True)
+        logger.info("[ROUTER] ├ó┼ôΓÇª Shutdown complete")

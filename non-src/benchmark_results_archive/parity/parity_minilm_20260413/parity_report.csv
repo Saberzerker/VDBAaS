@@ -1,0 +1,4 @@
+metric,current,main
+mean_latency_ms,78.14670085906982,{}
+local_hit_rate,57.99999999999999,{}
+cloud_fallback_rate,42.0,{}

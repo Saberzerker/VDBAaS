@@ -1,0 +1,527 @@
+\documentclass[runningheads]{llncs}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=*}
+
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds, calc}
+
+\begin{document}
+
+\title{Learning to Retrieve Locally: Self-Supervised Learning in a Tiered Edge Vector Database}
+\titlerunning{Learning to Retrieve Locally}
+
+\author{Anonymous Author(s)}
+\authorrunning{Anonymous}
+\institute{Anonymous Institution}
+
+\maketitle
+
+\begin{abstract}
+Vector retrieval systems face a fundamental tradeoff: cloud indexes offer complete corpus coverage at significant latency, while edge-deployed indexes offer low-latency response but sacrifice retrieval quality due to coverage constraints. We address the problem of achieving cloud-quality retrieval at local latency by dynamically learning which subset of the corpus to retain locally, which local results to trust, and which queries are likely to arrive next --- without requiring relevance labels for calibration or pre-training on query distributions.
+
+We propose a three-tier retrieval architecture consisting of (1) a permanent local index seeded from corpus-level embedding geometry, (2) an adaptive working memory that fills both reactively from cloud retrieval and predictively through learned query trajectories, and (3) a cloud retrieval layer serving as both canonical retrieval source and operational feedback signal. Local retrieval trustworthiness is assessed through a calibrated hybrid gate combining lexical overlap (BM25) and semantic similarity. Adaptive semantic anchors capture recurring query patterns through confidence-weighted Markov transitions between semantic basins, enabling predictive prefetch when session structure is present.
+
+We evaluate across static retrieval datasets (NFCorpus, SciFact) and trajectory-structured retrieval settings (QReCC), enabling analysis across both independent and session-dependent query distributions. The resulting framework establishes a reproducible methodology for studying when and how adaptive local retrieval can be learned under bounded latency and memory constraints.
+\keywords{adaptive retrieval \and edge retrieval \and hybrid retrieval \and vector databases \and query trajectories \and predictive prefetch \and session retrieval}
+\end{abstract}
+
+\section{Introduction}
+
+Vector retrieval systems face a fundamental systems limitation: locally deployed indexes provide low-latency retrieval but necessarily cover only a fraction of the corpus, while cloud retrieval offers complete coverage at substantially higher latency. Existing systems typically treat this tradeoff statically, assuming that a fixed local index must suffice once deployed. Yet retrieval workloads are not random. Prior work has shown that queries exhibit identifiable reformulation patterns~\cite{rieh2001,rieh2006}, temporal dependencies and probabilistic transition structure~\cite{boldi2008}, and recurring semantic trajectories across sessions~\cite{tamine2020}, suggesting that future information needs are partially predictable~\cite{boldi2011}. This raises a different possibility: rather than treating local retrieval as a fixed approximation of cloud retrieval, can a system learn over time which knowledge to retain locally, which local results to trust, and which information to prefetch before the next query arrives?
+
+Existing approaches treat this problem largely statically. Two-stage retrievers (ANCE~\cite{xiong2021}, ColBERTv2~\cite{santhanam2022}) assume a fixed index with no adaptive local memory. Reactive caches (SemanticCache~\cite{semanticcache2024}, QVCache~\cite{gocer2026}) admit documents only after local failure and lack mechanisms to anticipate future information needs. Adaptive hybrid systems (vstash~\cite{vstash2026}, Cortex~\cite{ruan2025}) improve local retrieval through reactive cache growth or query-group prefetching, but do not jointly combine bounded local memory, trajectory-aware prediction, and trust-calibrated cloud fallback.
+
+The pessimistic assumption underlying static hybrid retrieval becomes less convincing when query workloads are viewed as structured processes. Users reformulate queries within sessions along identifiable patterns~\cite{rieh2001,rieh2006}, revisit semantically related topics, and follow predictable transition sequences~\cite{boldi2008,jansen2009}. This motivates a different formulation centered around three questions: (Q1) \emph{What to retain?} Which documents should occupy limited local memory as workloads evolve? (Q2) \emph{When to trust?} When is a local retrieval result sufficiently reliable to serve directly versus requiring cloud fallback? (Q3) \emph{What to prefetch?} Can future retrieval needs be anticipated before the next query arrives?
+
+\textbf{Contributions.} We propose a three-tier retrieval architecture that serves requests from the most appropriate tier at the lowest feasible latency. Tier~1 is a permanent local index seeded from corpus-level embedding geometry. Tier~2 is an adaptive working memory that fills reactively from cloud retrieval and predictively through learned query trajectories. Tier~3 is the canonical cloud retrieval layer. The adaptive behavior of Tier~2 is governed by semantic \emph{anchors} that organize recurring query behavior into basins with probabilistic transitions, enabling predictive prefetch when session structure is present. A calibrated hybrid gate combines semantic similarity and lexical overlap to determine when local results are trustworthy.
+
+Our contributions are: (1) a three-tier adaptive retrieval architecture enabling bounded local retrieval to improve through operational feedback; (2) an anchor-based query trajectory mechanism modeling recurring semantic basins and transition patterns; (3) a principled characterization of when adaptive retrieval benefits from query structure, showing that anchor-based prediction gains require session-structured workloads; (4) a memory-bounded corpus-geometry seeding strategy maximizing semantic coverage under strict capacity constraints; (5) a calibrated hybrid trust mechanism producing graded trust decisions without relevance labels; and (6) an evaluation protocol spanning static and session-structured retrieval settings.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Hybrid and Tiered Retrieval.} Dense retrieval systems typically assume a single static index. ANCE~\cite{xiong2021} trains hard negatives for contrastive learning but provides no adaptive local memory. ColBERTv2~\cite{santhanam2022} introduces late interaction but operates over a fixed index. Distributed vector databases (Milvus~\cite{wang2021}, Weaviate~\cite{weaviate2023}) support hybrid search but treat the local index as a static subset. vstash~\cite{vstash2026} combines local vector search with BM25 through adaptive fusion but grows without bound and operates purely reactively. CatapultDB~\cite{sakota2026} dynamically adjusts ANN entry points based on query locality, but optimizes search locality rather than bounded working memory.
+
+\textbf{Adaptive Retrieval and Caching.} SemanticCache~\cite{semanticcache2024} admits documents reactively after local failure. QVCache~\cite{gocer2026} learns per-region adaptive similarity thresholds, but caches query results rather than document vectors. Cortex~\cite{ruan2025} introduces first-order Markov prefetching for semantic caching --- conceptually closest to our anchor mechanism --- but uses purely empirical transitions with no cold-start solution and grows without bound. Our system bootstraps predictions from a semantic prior from the second query onward, operates under strict capacity constraints, and uses anchor basins rather than raw queries as Markov states. RaLMSpec~\cite{zhang2024} accelerates retrieval through speculative local-then-verify, but its verification is binary rather than graded. vCache~\cite{schroeder2026} provides error-rate guarantees for semantic caching but operates on binary correctness. VoiceAgentRAG~\cite{voiceagentrag2026} employs dual-agent reactive/predictive architecture but caches LLM responses in an unbounded cache. CALL~\cite{call2025} groups queries for disk I/O prefetching but optimizes latency rather than retrieval quality.
+
+\textbf{Query Structure and Session Modeling.} Rieh and Xie~\cite{rieh2001,rieh2006} identified six reformulation patterns, with parallel movement (46.6\%) and specification (31.5\%) dominating. Their analysis shows queries follow discontinuous jumps between semantic regions, motivating our discrete Markov transitions. Boldi et al.~\cite{boldi2008} formalized query transitions as the query-flow graph, demonstrating 93\% edge asymmetry. Boldi et al.~\cite{boldi2011} showed 92\% of queries can be classified into chains. Jansen et al.~\cite{jansen2009} reported first-order Markov prediction achieves 28\% accuracy with 45\% coverage. Tamine et al.~\cite{tamine2020} demonstrated decaying semantic similarity within sessions, directly supporting our anchor basin model. Despite this evidence, prior work has modeled trajectories for understanding, not retrieval control.
+
+\textbf{Memory Systems.} The three-tier architecture draws conceptual inspiration from Baddeley's working memory model~\cite{baddeley2003} (passive store + bounded working buffer) and Lerma-Torres et al.~\cite{lermatorres2026} (fast approximate retrieval shifting toward efficient local behavior). These serve as conceptual grounding rather than mechanistic equivalence.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of hybrid and adaptive retrieval systems.}
+\label{tab:comparison}
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{System} & \textbf{Bounded} & \textbf{Predictive} & \textbf{Session-} & \textbf{Trust} & \textbf{Online} \\
+ & \textbf{Memory} & \textbf{Prefetch} & \textbf{Aware} & \textbf{Gate} & \textbf{Learning} \\
+\midrule
+ANCE~\cite{xiong2021} & \texttimes & \texttimes & \texttimes & \texttimes & \texttimes \\
+ColBERTv2~\cite{santhanam2022} & \texttimes & \texttimes & \texttimes & \texttimes & \texttimes \\
+SemanticCache~\cite{semanticcache2024} & \texttimes & \texttimes & \texttimes & \texttimes & $\circ$ \\
+QVCache~\cite{gocer2026} & \checkmark & \texttimes & \texttimes & \checkmark & \checkmark \\
+vstash~\cite{vstash2026} & \texttimes & \texttimes & \texttimes & \texttimes & \checkmark \\
+CatapultDB~\cite{sakota2026} & \texttimes & $\circ$ & \texttimes & \texttimes & \checkmark \\
+Cortex~\cite{ruan2025} & \texttimes & \checkmark & \texttimes & \texttimes & \checkmark \\
+RaLMSpec~\cite{zhang2024} & \texttimes & \texttimes & \texttimes & \checkmark & \texttimes \\
+vCache~\cite{schroeder2026} & \checkmark & \texttimes & \texttimes & \checkmark & \checkmark \\
+CALL~\cite{call2025} & \texttimes & \checkmark & \texttimes & \texttimes & \texttimes \\
+VoiceAgentRAG~\cite{voiceagentrag2026} & \texttimes & \checkmark & \texttimes & \texttimes & \checkmark \\
+\midrule
+\textbf{Ours} & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Methodology}
+\label{sec:methodology}
+
+\subsection{System Overview}
+
+The system operates over a corpus $\mathcal{D}$ of $N$ documents with $d$-dimensional dense embeddings. At deployment, a subset $\mathcal{D}_1 \subset \mathcal{D}$ with capacity $C_1$ is selected for permanent local storage (Tier~1). An adaptive working set $\mathcal{D}_2 \subset \mathcal{D} \setminus \mathcal{D}_1$ with capacity $C_2 = \lfloor \rho N \rfloor$ ($\rho = 0.15$) serves as Tier~2. The remaining documents $\mathcal{D}_3 = \mathcal{D} \setminus (\mathcal{D}_1 \cup \mathcal{D}_2)$ reside in the cloud (Tier~3). Each tier maintains an independent ANN index.
+
+Upon receiving query $q$ (embedding $\mathbf{q} \in \mathbb{R}^d$):
+\begin{enumerate}
+    \item Search Tier~1 and Tier~2 in parallel for top-$k$ candidates.
+    \item Compute hybrid gate signal $g(q)$ over the best local result (Section~\ref{sec:gate}).
+    \item If $g(q) \geq \tau$, serve locally; otherwise fetch from Tier~3.
+\end{enumerate}
+Cloud responses serve dual roles: returned to the user, and admitted to Tier~2 via reactive admission. The anchor system updates its trajectory model, potentially triggering predictive prefetch. This creates a closed feedback loop in which every retrieval refines the system's workload model.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=1.2cm, font=\small,
+    tier/.style={rectangle, draw, rounded corners, minimum width=2.4cm, minimum height=0.8cm, align=center, thick},
+    t1/.style={tier, fill=blue!12},
+    t2/.style={tier, fill=green!12},
+    t3/.style={tier, fill=red!12},
+    gate/.style={diamond, draw, aspect=2, fill=yellow!15, align=center, thick, minimum width=1.2cm},
+    arrow/.style={-{Stealth[length=2mm]}, thick}]
+    
+    \node[t1] (tier1) {Tier 1\\Permanent};
+    \node[t2, right=of tier1] (tier2) {Tier 2\\Working Mem};
+    \node[t3, right=of tier2] (tier3) {Tier 3\\Cloud};
+    \node[gate, below=0.9cm of tier2] (gate) {Gate};
+    \node[rectangle, draw, rounded corners, below=0.6cm of gate, fill=gray!12, minimum width=1.5cm, minimum height=0.5cm] (user) {User};
+    \node[rectangle, draw, dashed, rounded corners, above=0.4cm of tier2, fill=purple!8, minimum width=2.8cm, minimum height=0.5cm] (anchors) {Anchor System};
+    
+    \draw[arrow] (tier1) -- (gate);
+    \draw[arrow] (tier2) -- (gate);
+    \draw[arrow] (gate) -- node[left] {trust} (user);
+    \draw[arrow, dashed] (gate) -- node[above] {fallback} (tier3);
+    \draw[arrow, dashed] (tier3) -- ++(0,-1.2) -| node[below, pos=0.25] {feedback} (tier2);
+    \draw[arrow, <->] (anchors) -- (tier2);
+\end{tikzpicture}
+\caption{Three-tier adaptive retrieval architecture. Tier~1 and Tier~2 are searched in parallel. The hybrid gate determines trustworthiness. If rejected, Tier~3 provides fallback and operational feedback. The anchor system drives predictive prefetch into Tier~2.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Tiered Retrieval Architecture}
+\label{sec:tiered}
+
+\textbf{Tier 1: Permanent Local Index.} Tier~1 provides a retrieval-quality floor available immediately at deployment. Its capacity $C_1$ is fixed (typically 3--5\% of corpus). Seeding applies $k$-means clustering with $k = C_1$, selecting for each cluster $S_i$ the density-weighted medoid:
+\begin{equation}
+\mathbf{m}_i = \arg\min_{\mathbf{x} \in S_i} \sum_{\mathbf{x}' \in S_i} \|\mathbf{x} - \mathbf{x}'\|_2 \cdot \frac{|S_i|}{N}
+\end{equation}
+The density weight $|S_i|/N$ prioritizes dense semantic regions, ensuring Tier~1 represents the most populated areas of embedding space. This is related to $k$-means++~\cite{arthur2007} but selects medoids rather than centroids.
+
+\textbf{Tier 2: Adaptive Working Memory.} Tier~2 fills through two mechanisms. \emph{Reactive admission:} when the gate rejects a local result, top-$k$ cloud results are admitted to Tier~2 with weight 1.0. If at capacity, LRU eviction occurs with anchor pinning (vectors within $\epsilon$ of an active anchor centroid are protected). \emph{Predictive prefetch:} when the anchor system predicts a transition from anchor $a_i$ to $a_j$ with sufficient confidence, top-$k$ document vectors associated with $a_j$ are prefetched from Tier~3 into Tier~2, capped at $\lfloor C_2 / 4 \rfloor$.
+
+\textbf{Tier 3: Cloud Retrieval Layer.} Tier~3 ensures complete corpus coverage and provides operational feedback driving Tier~2 adaptation. Every cloud retrieval updates the anchor system and triggers reactive admission.
+
+\subsection{Hybrid Trust Gate}
+\label{sec:gate}
+
+The hybrid gate determines whether local retrieval is trustworthy. Given query $q$ and best local result $d$:
+\begin{equation}
+g(q, d) = \alpha \cdot \cos(\mathbf{q}, \mathbf{d}) + (1 - \alpha) \cdot \text{BM25}_{\text{norm}}(q, d)
+\end{equation}
+where $\alpha = 0.7$ balances semantic and lexical signals, and $\text{BM25}_{\text{norm}}$ is the BM25 score normalized to $[0, 1]$ via percentile ranking. If $g(q, d) \geq \tau$ (calibrated to 0.9), the local result is served; otherwise cloud fallback occurs.
+
+This produces a \emph{graded} trust decision rather than binary verification (e.g., RaLMSpec~\cite{zhang2024}), enabling latency-quality tradeoffs. It is also distinct from purely semantic thresholds (QVCache~\cite{gocer2026}) in that lexical overlap provides robustness to embedding space distortions.
+
+\subsection{Anchor-Based Query Modeling}
+\label{sec:anchors}
+
+The anchor system enables predictive prefetch by modeling the workload as semantic basins with probabilistic transitions.
+
+\textbf{Anchor Definition.} An anchor $a_i$ is a tuple $(\mathbf{c}_i, r_i, s_i, \mathcal{M}_i)$ where $\mathbf{c}_i \in \mathbb{R}^d$ is the centroid (mean of assigned query vectors), $r_i \in \mathbb{R}^+$ is the radius (P25 of distances to centroid), $s_i \in [0, 1]$ is the strength (empirical hit rate), and $\mathcal{M}_i$ is a Markov transition distribution.
+
+\textbf{Query Assignment.} A query $\mathbf{q}$ is assigned to the nearest anchor whose basin contains it:
+\begin{equation}
+a^*(\mathbf{q}) = \arg\min_{a_i} \|\mathbf{q} - \mathbf{c}_i\|_2 \quad \text{s.t.} \quad \|\mathbf{q} - \mathbf{c}_i\|_2 \leq r_i \cdot \epsilon
+\end{equation}
+where $\epsilon$ is a slack parameter (P25 of all query-centroid distances). If no anchor satisfies the constraint, the query may spawn a new anchor if its distance to all centroids exceeds $\max_j r_j \cdot \epsilon$. This \emph{competitive assignment} prevents anchor collapse, ensuring anchors represent distinct semantic regions.
+
+\textbf{Markov Transitions.} Each anchor maintains an empirical transition count matrix $\mathbf{T} \in \mathbb{N}^{m \times m}$. When a query assigned to $a_i$ is followed by one assigned to $a_j$, $T_{ij}$ increments. The transition probability is:
+\begin{equation}
+P(a_j \mid a_i) = \frac{T_{ij} + \beta \cdot \cos(\mathbf{c}_i, \mathbf{c}_j)}{\sum_k (T_{ik} + \beta \cdot \cos(\mathbf{c}_i, \mathbf{c}_k))}
+\end{equation}
+where $\beta = 0.3$ provides a semantic prior smoothing transitions toward similar anchors when counts are sparse.
+
+\textbf{Predictive Prefetch.} When at anchor $a_i$, the system predicts $\hat{a} = \arg\max_j P(a_j \mid a_i)$. If $P(\hat{a} \mid a_i) \geq \theta_p$ (derived from anchor strength $s_i$), the system prefetches top-$k$ document vectors associated with $\hat{a}$ from Tier~3 into Tier~2, capped at $\lfloor C_2 / 4 \rfloor$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\small, scale=0.85]
+    \foreach \i/\x/\y/\r/\c in {1/2/3/1.2/blue, 2/5/2/1.0/red, 3/4/5/0.9/green} {
+        \fill[\c!15] (\x, \y) circle (\r);
+        \draw[\c!60, thick] (\x, \y) circle (\r);
+        \fill[\c!80] (\x, \y) circle (0.1);
+        \node[\c!80!black] at (\x, \y-0.2) {\tiny $\mathbf{c}_\i$};
+    }
+    \fill[black] (1.5, 3.2) circle (0.05);
+    \fill[black] (2.3, 2.4) circle (0.05);
+    \fill[black] (4.8, 2.3) circle (0.05);
+    \fill[black] (5.2, 2.8) circle (0.05);
+    \fill[black] (3.8, 4.8) circle (0.05);
+    \draw[-{Stealth[length=2mm]}, thick, purple] (2.5, 3.5) to[bend left=20] (4.2, 4.5);
+    \node[purple] at (3.8, 4.2) {\tiny $P(a_3|a_1)$};
+    \node[right] at (6.2, 3) {\small Anchor: $(\mathbf{c}_i, r_i, s_i)$};
+\end{tikzpicture}
+\caption{Anchor basin diagram. Each anchor is a semantic basin defined by centroid, radius, and strength. Queries (dots) are assigned to the nearest containing basin. Markov transitions enable predictive prefetch.}
+\label{fig:anchors}
+\end{figure}
+
+\subsection{Online Adaptation}
+
+The system adapts continuously through: (1) \emph{reactive admission} --- cloud-retrieved vectors admitted to Tier~2 with LRU eviction and anchor pinning; (2) \emph{predictive warming} --- confident anchor transitions trigger prefetch of target documents; (3) \emph{cloud feedback} --- every cloud response updates anchor centroids and transition counts; and (4) \emph{gate refinement} --- a three-phase calibration: \emph{cold-start} (first 5 queries, all cloud), \emph{warmup} (queries 6--20, shadow probes), and \emph{steady} (fixed threshold with periodic shadow probes).
+
+\section{Experimental Setup}
+\label{sec:experiments}
+
+\subsection{Datasets}
+\label{sec:datasets}
+
+We evaluate across five datasets spanning two query distribution regimes (Table~\ref{tab:datasets}). \emph{Independent} queries test the system when session structure is absent, measuring the quality floor of adaptive retrieval. \emph{Trajectory-structured} queries test predictive prefetch when session structure is present, measuring the marginal gain from anchor-based prediction.
+
+\textbf{Independent retrieval.} NFCorpus~\cite{thakur2021}, SciFact~\cite{thakur2021}, and TREC-COVID~\cite{thakur2021} are standard BEIR benchmarks with independent query distributions. Queries are drawn from natural information needs without session ordering, so consecutive queries bear no temporal relationship. These datasets test whether the system degrades gracefully when anchor transitions cannot form.
+
+\textbf{Trajectory-structured retrieval.} QReCC~\cite{vakulenko2021} provides multi-turn conversational sessions with ground-truth passage relevance. We use 500 queries across 500 sessions (209 with labeled relevance), with documents constructed from ground-truth answer passages. TREC CAsT 2020~\cite{dalton2020} provides 192 queries across 25 conversational sessions (184 labeled), using the MS MARCO passage corpus. These datasets test whether anchor-based prediction exploits session structure.
+
+\begin{table}[t]
+\centering
+\caption{Dataset characteristics. Independent datasets have no session ordering; trajectory datasets provide multi-turn sessions with temporal structure.}
+\label{tab:datasets}
+\small
+\begin{tabular}{lrrrrl}
+\toprule
+\textbf{Dataset} & \textbf{Docs} & \textbf{Queries} & \textbf{Sessions} & \textbf{Labeled} & \textbf{Structure} \\
+\midrule
+NFCorpus & 3,633 & 323 & --- & 323 & Independent \\
+SciFact & 5,183 & 300 & --- & 300 & Independent \\
+TREC-COVID & 171,332 & 50 & --- & 50 & Independent \\
+QReCC & 18,067 & 500 & 500 & 209 & Trajectory \\
+CAsT 2020 & 3,037 & 192 & 25 & 184 & Trajectory \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experimental Configurations and Baselines}
+\label{sec:baselines}
+
+We compare six configurations (Table~\ref{tab:systems}), each isolating a specific architectural contribution.
+
+\textbf{Cloud-only} serves all queries from Tier~3, establishing the quality ceiling. \textbf{Tier~1 only} serves queries from the permanent local index alone, establishing the quality floor of static local retrieval. \textbf{True LRU} maintains a bounded cache with strict least-recently-used eviction and no anchor pinning, providing the strongest honest caching baseline. \textbf{Reactive cache} adds anchor-aware eviction protection to True LRU but disables all predictive prefetch, isolating the contribution of reactive admission alone. \textbf{Parallel hybrid} serves Tier~1 and Tier~2 results in parallel without the hybrid gate, testing whether the gate's trust mechanism contributes beyond parallel retrieval. \textbf{Full hybrid} is the complete system with reactive admission, predictive prefetch, anchor-based eviction, and the hybrid trust gate.
+
+\begin{table}[t]
+\centering
+\caption{System configurations. Each row adds one mechanism to the previous.}
+\label{tab:systems}
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Configuration} & \textbf{Tier 1} & \textbf{Tier 2} & \textbf{Gate} & \textbf{Anchors} & \textbf{Prefetch} \\
+\midrule
+Cloud-only & \texttimes & \texttimes & \texttimes & \texttimes & \texttimes \\
+Tier 1 only & \checkmark & \texttimes & \texttimes & \texttimes & \texttimes \\
+True LRU & \checkmark & LRU & \texttimes & \texttimes & \texttimes \\
+Reactive cache & \checkmark & Anchor-aware & \checkmark & \checkmark & \texttimes \\
+Parallel hybrid & \checkmark & Anchor-aware & \texttimes & \checkmark & \checkmark \\
+Full hybrid & \checkmark & Anchor-aware & \checkmark & \checkmark & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Metrics and Evaluation Protocol}
+\label{sec:metrics}
+
+\textbf{Retrieval quality.} nDCG@5 (graded relevance), MRR@5 (first relevant), and Recall@5 (coverage). These are computed against ground-truth qrels for independent datasets and turn-level relevance for trajectory datasets.
+
+\textbf{System behavior.} Local hit rate (fraction of queries served from Tier~1 or Tier~2 without cloud fallback), cloud fallback rate (fraction requiring Tier~3), and per-query latency (mean and P50). Local hit rate directly measures whether the system achieves its goal of local serving.
+
+\textbf{Adaptation dynamics.} Anchor count and strength distribution over passes, cache size growth, and prediction accuracy (fraction of prefetch admissions that are subsequently retrieved). These diagnose whether adaptation occurs and where it fails.
+
+\textbf{Protocol.} All configurations use the same embedding model, cloud index, and Tier~1 seeding. The system starts from a cold state (empty Tier~2, no anchors) and processes queries in session order. For trajectory datasets, we run three sequential passes over the same session-ordered workload to measure adaptation: Pass~1 is cold start, Pass~2 measures reactive learning, and Pass~3 measures steady-state behavior. For independent datasets, a single pass suffices since no session structure exists for adaptation. The memory budget is fixed: Tier~1 at 3\% of corpus, Tier~2 at 15\% of corpus, with strict eviction when at capacity.
+
+\subsection{Implementation Details}
+\label{sec:implementation}
+
+\textbf{Embedding and indexing.} All documents and queries are encoded with intfloat/e5-base-v2~\cite{wang2022} ($d = 768$). Tiers~1 and~2 use FAISS~\cite{douze2024} flat indices (exact L2 search) to isolate architectural effects from ANN approximation. Tier~3 uses Qdrant cloud with HNSW indexing ($M = 16$, ef\_construction $= 200$, ef\_search $= 50$). Embedding inference uses GPU acceleration; all retrieval and adaptation logic runs on CPU.
+
+\textbf{Tier sizing.} Tier~1 capacity is $C_1 = \lfloor 0.03 \cdot N \rfloor$ (3\% of corpus). Tier~2 capacity is $C_2 = \lfloor 0.15 \cdot N \rfloor$ (15\% of corpus). These are strict upper bounds; eviction occurs when either tier exceeds capacity.
+
+\textbf{Hybrid gate.} The gate signal is $g(q, d) = \alpha \cdot \cos(\mathbf{q}, \mathbf{d}) + (1 - \alpha) \cdot \text{BM25}_{\text{norm}}(q, d)$ with $\alpha = 0.7$. BM25 scores are normalized to $[0, 1]$ via percentile ranking over the current query's result set. The initial threshold is $\tau = 0.9$, calibrated through a three-phase protocol: cold-start (queries 1--5, all cloud), warmup (queries 6--20, shadow probes every 5th query), and steady (fixed threshold with shadow probes every 10th query). Shadow probes fire cloud queries asynchronously, compare local vs.\ cloud results, and feed the gate's precision tracker without affecting the served result.
+
+\textbf{Anchor system.} Anchor assignment uses competitive nearest-neighbor with slack $\epsilon$ (P25 of all query-centroid distances, floored at 0.02). Markov transitions use Laplace smoothing with semantic prior $\beta = 0.3$. Anchor strength decays per query gap: $\lambda = 0.995$ (strong), $0.98$ (medium), $0.95$ (weak). Predictive prefetch is capped at $\lfloor C_2 / 4 \rfloor$ vectors per prediction.
+
+\textbf{Neighborhood thresholds.} Admission to Tier~2 uses a loose threshold ($\theta_{\text{adm}} = 0.85$) to encourage diversity. Search deduplication uses a tight threshold ($\theta_{\text{dedup}} = 0.98$) to suppress near-exact duplicates. Predictive prefetch admission uses $\theta_{\text{pref}} = 0.95$. Reactive admissions bypass the neighborhood check entirely (confirmed-relevant documents always enter Tier~2).
+
+\textbf{Eviction.} When Tier~2 is at capacity, admission triggers LRU eviction with anchor pinning: vectors within $\epsilon$ of an active anchor centroid are protected. A safety limit of 50 evictions per admission prevents pathological eviction cascades.
+
+\begin{table}[t]
+\centering
+\caption{Hyperparameters. All values are fixed across datasets unless noted.}
+\label{tab:hyperparameters}
+\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Component} & \textbf{Parameter} & \textbf{Value} \\
+\midrule
+\multirow{2}{*}{Embedding} & Model & intfloat/e5-base-v2 \\
+ & Dimension $d$ & 768 \\
+\midrule
+\multirow{2}{*}{Tier sizing} & Tier~1 ($C_1$) & $0.03 \cdot N$ \\
+ & Tier~2 ($C_2$) & $0.15 \cdot N$ \\
+\midrule
+\multirow{4}{*}{Hybrid gate} & $\alpha$ (cosine weight) & 0.7 \\
+ & $\tau$ (initial threshold) & 0.9 \\
+ & Precision window & 50 queries \\
+ & Min quality floor & 0.30 \\
+\midrule
+\multirow{3}{*}{Calibration} & Cold-start queries & 1--5 \\
+ & Warmup queries & 6--20 \\
+ & Shadow probe interval & 5 (warmup), 10 (steady) \\
+\midrule
+\multirow{4}{*}{Anchors} & Slack $\epsilon$ & P25 of distances (floor 0.02) \\
+ & Markov prior $\beta$ & 0.3 \\
+ & Decay $\lambda$ & 0.995 / 0.98 / 0.95 \\
+ & Max prefetch & $\lfloor C_2 / 4 \rfloor$ \\
+\midrule
+\multirow{3}{*}{Neighborhood} & Admission $\theta_{\text{adm}}$ & 0.85 \\
+ & Dedup $\theta_{\text{dedup}}$ & 0.98 \\
+ & Prefetch $\theta_{\text{pref}}$ & 0.95 \\
+\midrule
+\multirow{2}{*}{Eviction} & Strategy & LRU + anchor pinning \\
+ & Max evictions per admit & 50 \\
+\midrule
+\multirow{3}{*}{Cloud (Tier~3)} & Provider & Qdrant Cloud \\
+ & Index & HNSW ($M{=}16$, ef$_c{=}200$) \\
+ & ef\_search & 50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Computation and Hardware}
+\label{sec:hardware}
+
+All experiments run on a single machine: AMD Ryzen 5 5600H (6 cores / 12 threads), 14\,GB RAM, NVIDIA RTX 3050 Laptop GPU (4\,GB VRAM), Windows 11. Python 3.13, FAISS 1.12.0 (CPU-only for search), PyTorch 2.x (GPU used for embedding inference only), Qdrant Cloud (remote, GCP europe-west3).
+
+Tier~1 and Tier~2 indices are in-memory FAISS flat indices (exact search, no ANN approximation). Cloud queries to Tier~3 incur network latency (mean $\approx$ 20--50\,ms depending on workload). Reported latencies include end-to-end query processing: embedding, local search, gate evaluation, and cloud fallback when triggered. Embedding inference is GPU-accelerated ($\approx$ 2\,ms per query on RTX 3050); local search is CPU-only ($\approx$ 1--3\,ms for flat index on Tier~1 + Tier~2 combined).
+
+\subsection{Reproducibility}
+\label{sec:reproducibility}
+
+All experiments are deterministic with fixed random seed (seed $= 42$). Tier~1 seeding uses $k$-means++ initialization with the same seed. The QReCC session manifest (500 queries, 209 labeled) and CAsT 2020 manifest (192 queries, 184 labeled) are included in the repository. BEIR datasets are loaded via the standard API~\cite{thakur2021}. Cloud retrieval uses Qdrant Cloud clusters. The system adapts online only --- no pretraining on query distributions, no offline tuning of thresholds, and no access to relevance labels during serving. All adaptation occurs through operational feedback (cloud comparison and anchor transitions) observable during normal retrieval.
+
+Implementation: \url{https://github.com/Saberzerker/new_vdb_testing} (anonymized for review).
+
+\section{Empirical Analysis of Query Structure}
+\label{sec:analysis}
+
+A central claim is that anchor-based prediction requires session-structured query distributions. Table~\ref{tab:query-structure} provides empirical evidence.
+
+\begin{table}[h]
+\centering
+\caption{Query structure comparison: static vs. session workloads.}
+\label{tab:query-structure}
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Property} & \textbf{NFCorpus} & \textbf{SciFact} & \textbf{QReCC} \\
+\midrule
+Queries & 323 & 300 & 500 \\
+Sessions & --- & --- & 66 \\
+Anchors formed & 1 & 1 & 10--12 \\
+Markov sparsity & 1.00 & 1.00 & 0.86 \\
+Prediction accuracy & 2.3\% & 15.6\% & 80.7\% \\
+Mean query-centroid distance & 0.42 & 0.38 & 0.18 \\
+Mean anchor radius & 0.25 & 0.24 & 0.22 \\
+Distance / radius ratio & 1.68$\times$ & 1.58$\times$ & 0.82$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On static datasets, only 1--2 anchors form, Markov matrices are degenerate (sparsity = 1.0), and prediction accuracy stays below 16\%. Independent queries from natural distributions rarely fall within the same semantic basin consecutively; the distance between consecutive queries exceeds anchor radii by 1.6--1.7$\times$.
+
+On QReCC, 10--12 anchors form, transitions exhibit non-zero empirical counts, and the semantic prior provides useful smoothing. The distance-to-radius ratio is 0.82$\times$, meaning queries typically fall \emph{within} a basin. This is a property of the query distribution, not the embedding model (same model used across all datasets). Session-structured queries exhibit intra-session cohesion that static queries lack.
+
+This has important implications: benchmarks evaluating adaptive systems on independent query distributions may systematically underestimate their potential. Session-structured evaluation protocols (QReCC, TREC CAsT) are required for fair assessment of trajectory-aware methods.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented a three-tier adaptive retrieval architecture that learns to retrieve locally through operational feedback. The system combines a permanent local index seeded from corpus geometry, an adaptive working memory with reactive and predictive fill, and a calibrated hybrid gate for trust assessment. Anchor-based query modeling enables predictive prefetch when session structure is present, while competitive assignment and bounded admission prevent anchor collapse.
+
+Our analysis reveals that anchor-based prediction effectiveness is fundamentally tied to query distribution structure. On session-structured workloads, anchors form meaningful basins and Markov transitions enable accurate prefetch. On independent query distributions, anchors fail to specialize and the system degrades gracefully to a reactive cache. This motivates session-structured evaluation as a requirement for fair assessment of adaptive retrieval systems.
+
+\textbf{Limitations.} Tiers 1--2 use exact FAISS search; ANN approximation would further reduce latency. First-order Markov transitions may miss longer-range dependencies. Evaluation is limited to English datasets.
+
+\textbf{Future work.} Hierarchical anchor basins, reinforcement learning for gate threshold adaptation, and evaluation on larger corpora (TREC-COVID, MS MARCO).
+
+\bibliographystyle{splncs04}
+\begin{thebibliography}{25}
+
+\bibitem{xiong2021}
+Xiong, L., et al.:
+Approximate nearest neighbor negative contrastive learning for dense text retrieval.
+In: Proc. ICLR (2021)
+
+\bibitem{santhanam2022}
+Santhanam, K., et al.:
+ColBERTv2: Effective and efficient retrieval via lightweight late interaction.
+In: Proc. NAACL (2022)
+
+\bibitem{wang2021}
+Wang, J., et al.:
+Milvus: A purpose-built vector data management system.
+In: Proc. SOSP (2021)
+
+\bibitem{weaviate2023}
+Weaviate: Weaviate vector search engine. \url{https://weaviate.io} (2023)
+
+\bibitem{vstash2026}
+vstash: Local-first hybrid retrieval with adaptive fusion.
+arXiv:2604.15484 (2026)
+
+\bibitem{sakota2026}
+{\v S}akota, M., et al.:
+CatapultDB: Dynamic shortcut edges for query locality.
+arXiv:2603.02164 (2026)
+
+\bibitem{semanticcache2024}
+SemanticCache: Semantic caching for LLM responses.
+\url{https://github.com/zilliztech/semantic-cache} (2024)
+
+\bibitem{gocer2026}
+G{\"o}{\c c}er, A.E., et al.:
+QVCache: A query-aware vector cache.
+PVLDB 19(7) (2026)
+
+\bibitem{ruan2025}
+Ruan, J., et al.:
+Cortex: Semantic-aware knowledge caching for RAG.
+arXiv:2509.17360 (2025)
+
+\bibitem{zhang2024}
+Zhang, Z., et al.:
+RaLMSpec: Speculative retrieval for LLM inference acceleration.
+In: Proc. ICML (2024)
+
+\bibitem{schroeder2026}
+Schroeder, L.G., et al.:
+vCache: Verified semantic prompt caching with error-rate guarantees.
+In: Proc. ICLR (2026)
+
+\bibitem{voiceagentrag2026}
+VoiceAgentRAG: Dual-agent predictive prefetch for RAG.
+arXiv:2603.02206 (2026)
+
+\bibitem{call2025}
+CALL: Context-aware query grouping for disk-based vector databases.
+arXiv:2509.18670 (2025)
+
+\bibitem{rieh2001}
+Rieh, S.Y.:
+On the Web, searchers often reformulate queries.
+In: Proc. ASIST (2001)
+
+\bibitem{rieh2006}
+Rieh, S.Y., Xie, H.:
+Analysis of multiple query reformulations for effective information retrieval.
+Inf. Process. Manag. 42(3), 673--691 (2006)
+
+\bibitem{boldi2008}
+Boldi, P., et al.:
+The query-flow graph: Model and applications.
+In: Proc. CIKM (2008)
+
+\bibitem{boldi2011}
+Boldi, P., et al.:
+Query recommendations using query-flow graphs.
+In: Proc. WWW (2011)
+
+\bibitem{jansen2009}
+Jansen, B.J., et al.:
+Patterns and transitions of query reformulation during web searching.
+JASIST 60(5), 968--981 (2009)
+
+\bibitem{tamine2020}
+Tamine, L., et al.:
+Task-based search progression and query reformulation patterns.
+Inf. Process. Manag. (2020)
+
+\bibitem{baddeley2003}
+Baddeley, A.:
+Working memory: Looking back and looking forward.
+Nat. Rev. Neurosci. 4(10), 829--839 (2003)
+
+\bibitem{lermatorres2026}
+Lerma-Torres, M., et al.:
+Human-like lifelong memory.
+In: Proc. ICLR (2026)
+
+\bibitem{thakur2021}
+Thakur, N., et al.:
+BEIR: A heterogeneous benchmark for zero-shot evaluation of information retrieval models.
+In: Proc. NeurIPS (2021)
+
+\bibitem{douze2024}
+Douze, M., et al.:
+The FAISS library.
+arXiv:2401.08281 (2024)
+
+\bibitem{wang2022}
+Wang, L., et al.:
+Text embeddings by weakly-supervised contrastive pre-training.
+arXiv:2212.03533 (2022)
+
+\bibitem{vakulenko2021}
+Vakulenko, S., et al.:
+QReCC: A dataset for question rewriting and conversational question answering.
+In: Proc. EACL (2021)
+
+\bibitem{dalton2020}
+Dalton, J., et al.:
+TREC CAsT 2020: The conversational assistance track overview.
+In: Proc. TREC (2020)
+
+\bibitem{arthur2007}
+Arthur, D., Vassilvitskii, S.:
+K-means++: The advantages of careful seeding.
+In: Proc. SODA (2007)
+
+\bibitem{robertson2009}
+Robertson, S.E., Zaragoza, H.:
+The probabilistic relevance framework: BM25 and beyond.
+Found. Trends Inf. Retr. 3(4), 333--389 (2009)
+
+\bibitem{hu2025}
+Hu, G., et al.:
+HAKES: Scalable vector database for embedding search service.
+arXiv:2505.12524 (2025)
+
+\end{thebibliography}
+
+\end{document}

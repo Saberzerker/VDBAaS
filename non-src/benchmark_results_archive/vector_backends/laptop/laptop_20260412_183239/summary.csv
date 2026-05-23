@@ -1,0 +1,4 @@
+backend,device_label,mode,queries,corpus_size,top_k,index_type,vector_count,index_build_ms,status,mean_latency_ms,p50_latency_ms,p95_latency_ms,mean_recall_at_k,mean_mrr_at_k,mean_ndcg_at_k,reason
+faiss,laptop,quick,0,1000,5,IndexFlatIP,1000.0,8.109699992928654,ok,0.0,0.0,0.0,0.0,0.0,0.0,
+qdrant,laptop,local,0,1000,5,,,,failed,,,,,,,Point id corpus_651 is not a valid UUID
+chroma,laptop,persistent,0,1000,5,,1000.0,361.8125999928452,ok,0.0,0.0,0.0,0.0,0.0,0.0,

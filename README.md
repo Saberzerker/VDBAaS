@@ -1,197 +1,137 @@
+# VDBaaS: Hybrid Tiered Vector Database
 
-# ⚡ Hybrid VDB  
-**Bounded Hybrid Retrieval with Anchor & Momentum Prefetching**
+A production-ready vector database system implementing a hybrid tiered architecture that optimizes for latency and cost through adaptive routing, intelligent prefetching, and dynamic caching across cloud and local storage.
 
-A three-tier hybrid vector retrieval system for **low-latency, privacy-aware search**, evaluated on BEIR and QReCC benchmarks.
+## Core Components
 
----
+The system is organized as follows:
 
-## 🧠 Overview
+### `src/` — Core Library
+- **`hybrid_router.py`** — Main routing logic that dispatches queries between local tier-1 and cloud tier-2 based on query characteristics and cached anchor predictions
+- **`storage_engine.py`** — FAISS-based local storage and persistence management
+- **`anchor_system.py`** — Anchor clustering system for predictive routing and prefetching
+- **`reranker.py`** — Hybrid gating mechanism for combining tier results
+- **`semantic_cache.py`** — Dynamic query-adaptive caching layer
+- **`cloud_client.py`** — Integration with Qdrant cloud backend
+- **`markov_transitions.py`** — Session-aware state tracking for multi-turn queries
+- **`quantization.py`** — Compression and quantization utilities
+- **`config.py`** — Centralized configuration management
+- **`metrics.py`** — Performance telemetry and logging
 
-Hybrid VDB combines:
-- **Local retrieval (fast)**
-- **Cloud retrieval (accurate)**
-- **Adaptive routing (learned calibration)**
+### `benchmark/` — Evaluation Framework
+- **`benchmark.py`** — Main orchestrator for running experiments
+- **`eval_metrics.py`** — nDCG, MRR, Recall, and latency calculations
+- **`benchmark_config.py`** — Benchmark configuration and paths
+- **`data_loader.py`** — Dataset loading (BEIR, QReCC, TREC-CAsT 2020)
+- **`workloads/`** — Benchmark datasets (workload data and indices)
+- **`results/`** — Benchmark output and metrics
 
-to achieve **cloud-level quality at edge latency**.
+### `scripts/` — Benchmark Runners
+- **`run_*.py`** — Dataset-specific benchmark scripts (run_nfcorpus, run_cast2020, etc.)
+- **`seed_*.py`** — Index initialization and setup scripts
+- **`run_ablation_suite.py`** — Automated variant testing
+- **`parallel_launch.py`** — Distributed benchmark execution
 
----
+## Getting Started
 
-## 🏗️ Architecture
-
-```
-
-Query → [T1 Permanent (k-means, 3%)] → hit? → serve locally
-↓ miss
-[T2 Dynamic (bounded cache)]  → hit? → serve locally
-↓ miss
-[T3 Cloud (Qdrant)]           → fetch + cache neighborhood
-
-````
-
-### Tiers
-
-- **T1 (Permanent Index)**  
-  - K-means seeded  
-  - ~3% of corpus  
-  - Read-only, high-quality representatives  
-
-- **T2 (Dynamic Cache)**  
-  - Bounded LRU  
-  - Anchor-driven predictive prefetch  
-  - ~15% capacity  
-
-- **T3 (Cloud)**  
-  - Qdrant Cloud  
-  - Canonical ground truth  
-  - Fallback + supervision signal  
-
----
-
-## 🚀 Quick Start
-
-### 1. Clone & Setup
-
+### Installation
 ```bash
-git clone https://github.com/Saberzerker/new_vdb_testing.git
-cd new_vdb_testing
-git checkout release-03
-
-python -m venv .venv
-.venv\Scripts\activate   # Windows
 pip install -r requirements.txt
-````
-
----
-
-### 2. Add Shared Data (not in repo)
-
-Copy into project root:
-
-```
-.env
-benchmark/workloads/
-data/workloads/
 ```
 
----
+The system automatically downloads required embedding models and datasets on first use.
 
-### 3. Seed Cloud (one-time)
+### Running Benchmarks
+
+Run a single dataset benchmark:
+```bash
+python scripts/run_nfcorpus.py --variant full_hybrid
+```
+
+Run all benchmarks:
+```bash
+python scripts/run_all_benchmarks.py
+```
+
+Run ablation studies (test all variants):
+```bash
+python scripts/run_ablation_suite.py --dataset nfcorpus
+```
+
+### Reproducing Results
+
+See the reference benchmark results in `benchmark/results/qrecc_medium_eviction_fix/` for example outputs. To reproduce:
 
 ```bash
-python scripts/seed_cloud.py --workload-dir benchmark/workloads/beir/nfcorpus
-python scripts/seed_cloud.py --workload-dir benchmark/workloads/beir/scifact
-python scripts/seed_cloud.py --workload-dir benchmark/workloads/beir/trec-covid
-python scripts/seed_cloud.py --workload-dir benchmark/workloads/qrecc
+python scripts/run_cast2020.py --variant full_hybrid
 ```
 
----
+Results are saved to `benchmark/results/` with detailed metrics and logs.
 
-### 4. Build T1 Indices (one-time)
+## Key Features
+
+- **Tiered Architecture**: Combines fast local FAISS indices with cost-effective cloud search
+- **Adaptive Routing**: Predicts optimal tier based on historical query patterns (anchor system)
+- **Prefetching**: Proactively loads predicted relevant docs to minimize cloud calls
+- **Dynamic Caching**: Learns which queries benefit most from local caching
+- **Session-Aware**: Tracks multi-turn conversation context for better routing
+- **Configurable**: Easy to adjust tier sizes, cache policies, and routing thresholds
+
+## Architecture Overview
+
+```
+Query Input
+    |
+Hybrid Router (adaptive decision)
+    |- Local Tier-1 (FAISS) [fast, limited capacity]
+    |   - Return if confident + cached results
+    |- Cloud Tier-2 (Qdrant) [unlimited, higher latency]
+    |   - Prefetch predicted results to cache
+    |
+Hybrid Reranker (combine & optimize results)
+    |
+Return Results
+```
+
+## Configuration
+
+Core settings are in `src/config.py`:
+- `CLOUD_ENABLED` — Enable/disable cloud tier
+- `LOCAL_CAPACITY` — Size of tier-1 index
+- `CACHE_SIZE` — Dynamic cache capacity
+- `GATE_THRESHOLD` — Routing confidence threshold
+- `ANCHOR_COUNT` — Number of anchor clusters for routing
+
+## Project Structure
+
+```
+.
+├── src/                    # Core library (clean, production code)
+├── benchmark/              # Evaluation framework
+├── scripts/                # Benchmark runners and utilities
+├── non-src/                # Development artifacts (analysis, notes, full data)
+│   ├── analysis/           # Analysis scripts and diagnostics
+│   ├── notes/              # Session transcripts and work documentation
+│   ├── paper/              # Paper materials
+│   ├── data_full/          # Full workload data and indices
+│   ├── models_cache/       # Pre-downloaded embedding models
+│   └── benchmark_results_archive/  # Old benchmark runs
+├── data/                   # Symlink to non-src/data_full/data (for convenience)
+├── models/                 # Symlink to non-src/models_cache/models (for convenience)
+└── requirements.txt        # Python dependencies
+```
+
+## CLEF Submission
+
+For submission to CLEF, you can exclude the `non-src/` directory:
 
 ```bash
-python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/beir/nfcorpus
-python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/beir/scifact
-python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/beir/trec-covid
-python scripts/seed_permanent_kmeans.py --workload-dir benchmark/workloads/qrecc
+git archive --format=tar.gz -o vdbaas-submission.tar.gz HEAD -- \
+  'src/' 'benchmark/' 'scripts/' 'README.md' 'requirements.txt'
 ```
 
----
+This creates a clean submission with only the core code, documentation, and one reference benchmark result.
 
-### 5. Run Benchmarks
+## License
 
-#### Full Runs
-
-```bash
-python scripts/run_nfcorpus.py              # ~15 min
-python scripts/run_scifact.py               # ~15 min
-python scripts/run_trec_covid.py --skip-baselines  # ~30 min
-python scripts/run_qrecc.py --quick         # ~2.5h
-```
-
-#### Single Variant
-
-```bash
-python scripts/run_nfcorpus.py --variant cloud_only
-```
-
-#### Collect Results
-
-```bash
-python scripts/collect_results.py
-```
-
----
-
-## 🔬 Variants
-
-| Variant           | Description                          | Cloud  |
-| ----------------- | ------------------------------------ | -----  |
-| `cloud_only`      | Pure cloud baseline                  | ✅     |
-| `parallel_hybrid` | Local + cloud parallel (cosine gate) | ✅     |
-| `full_hybrid`     | Adaptive routing + fallback          | ✅     |
-| `reactive_cache`  | No predictive prefetch               | ✅     |
-| `local_only`      | Fully local                          | ❌     |
-| `local_full`      | Full corpus brute force (ceiling)    | ❌     | [Requires Cloud for intial seeding of entire corpus]
-| `random_3pct`     | Random subset (ablation)             | ✅     |
-
----
-
-## 📁 Project Structure
-
-```
-src/
-  hybrid_router.py        # Core routing logic
-  local_vdb.py            # FAISS-based local index
-  cloud_client.py         # Qdrant integration
-  anchor_system.py        # Anchor clustering + prediction
-  reranker.py             # Hybrid gating
-  semantic_cache.py       # Dynamic clustering
-  storage_engine.py       # FAISS storage
-  metrics.py              # Telemetry
-
-benchmark/
-  benchmark.py            # Orchestrator
-  eval_metrics.py         # nDCG, MRR, Recall
-  data_loader.py          # Dataset handling
-
-scripts/
-  run_*.py                # Benchmark runners
-  seed_*.py               # Index + cloud setup
-  collect_results.py      # Result aggregation
-  per_turn_analysis.py    # Session analysis
-```
-
----
-
-## ⚙️ Configuration
-
-Defined in `src/config.py` and `benchmark/benchmark_config.py`:
-
-```python
-TIER1_PERCENT = 0.03
-TIER2_PERCENT = 0.15
-EMBEDDING_MODEL = "intfloat/e5-base-v2"
-PREFETCH_ENABLED = True
-```
-
----
-
-## 📊 Key Characteristics
-
-* Sub-5ms local retrieval latency
-* Adaptive hybrid routing (no manual thresholds)
-* Session-aware predictive caching
-* Works across BEIR + QReCC
-
----
-
-## 📄 Status
-
-Paper under preparation for **CLEF 2026**.
-
----
-
-## 📜 License
-
-Research use only.
+See LICENSE file for details.

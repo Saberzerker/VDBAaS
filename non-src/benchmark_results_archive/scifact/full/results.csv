@@ -1,0 +1,301 @@
+query_num,query_id,query_type,query_text,latency_ms,source,confidence,timestamp,expected_ids_count,recall_at_k,precision_at_k,mrr_at_k,ndcg_at_k,success_at_1
+1,1,beir,0-dimensional biomaterials show inductive properties.,192.62409210205078,tier3_cloud,0.35861817,0.7742574214935303,1,1.0,0.1,0.2,0.38685280723454163,0.0
+2,3,beir,"1,000 genomes project enables mapping of genetic sequence variation consisting o",1.4853477478027344,tier2_dynamic,1.444474220275879,1.2780323028564453,1,0.0,0.0,0.0,0.0,0.0
+3,5,beir,1/2000 in UK have abnormal PrP positivity.,1.8689632415771484,tier2_dynamic,1.5197625160217285,1.781644582748413,1,0.0,0.0,0.0,0.0,0.0
+4,13,beir,5% of perinatal mortality is due to low birth weight.,1.6045570373535156,tier2_dynamic,1.4467504024505615,2.2850303649902344,1,0.0,0.0,0.0,0.0,0.0
+5,36,beir,A deficiency of vitamin B12 increases blood levels of homocysteine.,1.9574165344238281,tier2_dynamic,1.1835124492645264,2.789579153060913,2,0.0,0.0,0.0,0.0,0.0
+6,42,beir,A high microerythrocyte count raises vulnerability to severe anemia in homozygou,1.5408992767333984,tier2_dynamic,1.4610934257507324,3.292992115020752,1,0.0,0.0,0.0,0.0,0.0
+7,48,beir,"A total of 1,000 people in the UK are asymptomatic carriers of vCJD infection.",2.1986961364746094,tier2_dynamic,1.332364559173584,3.797305107116699,1,0.0,0.0,0.0,0.0,0.0
+8,49,beir,ADAR1 binds to Dicer to cleave pre-miRNA.,1.9333362579345703,tier2_dynamic,1.38295316696167,4.301693439483643,1,0.0,0.0,0.0,0.0,0.0
+9,50,beir,AIRE is expressed in some skin tumors.,1.9364356994628906,tier2_dynamic,1.4748635292053223,4.805898666381836,1,0.0,0.0,0.0,0.0,0.0
+10,51,beir,ALDH1 expression is associated with better breast cancer outcomes.,1.8534660339355469,tier2_dynamic,1.2689082622528076,5.309662818908691,1,0.0,0.0,0.0,0.0,0.0
+11,53,beir,ALDH1 expression is associated with poorer prognosis in breast cancer.,2.355337142944336,tier2_dynamic,1.1050373315811157,5.8145928382873535,1,0.0,0.0,0.0,0.0,0.0
+12,54,beir,AMP-activated protein kinase (AMPK) activation increases inflammation-related fi,2.0055770874023438,tier2_dynamic,1.1761865615844727,6.318599700927734,1,0.0,0.0,0.0,0.0,0.0
+13,56,beir,APOE4 expression in iPSC-derived neurons increases AlphaBeta production and tau ,1.7349720001220703,tier2_dynamic,1.0711009502410889,6.822062253952026,1,0.0,0.0,0.0,0.0,0.0
+14,57,beir,APOE4 expression in iPSC-derived neurons increases AlphaBeta production and tau ,2.041339874267578,tier2_dynamic,1.0627063512802124,7.326075315475464,1,0.0,0.0,0.0,0.0,0.0
+15,70,beir,Activation of PPM1D suppresses p53 function.,1.735687255859375,tier2_dynamic,1.03085458278656,7.829480886459351,2,0.0,0.0,0.0,0.0,0.0
+16,72,beir,Activator-inhibitor pairs are provided dorsally by Admpchordin.,2.075672149658203,tier2_dynamic,1.3655261993408203,8.334150552749634,1,0.0,0.0,0.0,0.0,0.0
+17,75,beir,"Active H. pylori urease has a polymeric structure that compromises two subunits,",1.4481544494628906,tier2_dynamic,0.846203625202179,8.83710503578186,1,1.0,0.1,1.0,1.0,1.0
+18,94,beir,Albendazole is used to treat lymphatic filariasis.,2.1414756774902344,tier2_dynamic,1.439258337020874,9.341439962387085,1,0.0,0.0,0.0,0.0,0.0
+19,99,beir,Alizarin forms hydrogen bonds with residues involved in PGAM1 substrate binding.,2.112865447998047,tier2_dynamic,1.2884267568588257,9.845818042755127,1,0.0,0.0,0.0,0.0,0.0
+20,100,beir,All hematopoietic stem cells segregate their chromosomes randomly.,2.050161361694336,tier2_dynamic,1.1218807697296143,10.349643468856812,1,0.0,0.0,0.0,0.0,0.0
+21,113,beir,Angiotensin converting enzyme inhibitors are associated with increased risk for ,2.140045166015625,tier2_dynamic,1.269498348236084,10.85372543334961,1,0.0,0.0,0.0,0.0,0.0
+22,115,beir,Anthrax spores can be disposed of easily after they are dispersed.,1.870870590209961,tier2_dynamic,1.3846280574798584,11.357459545135498,1,0.0,0.0,0.0,0.0,0.0
+23,118,beir,Antibiotic induced alterations in the gut microbiome reduce resistance against C,1.9419193267822266,tier2_dynamic,1.0133469104766846,11.861483335494995,1,0.0,0.0,0.0,0.0,0.0
+24,124,beir,Antiretroviral therapy reduces rates of tuberculosis across a broad range of CD4,1.9605159759521484,tier2_dynamic,0.8636686205863953,12.365775108337402,1,0.0,0.0,0.0,0.0,0.0
+25,127,beir,Arginine 90 in p150n is important for interaction with EB1.,2.1009445190429688,tier2_dynamic,1.2484920024871826,12.870474576950073,1,0.0,0.0,0.0,0.0,0.0
+26,128,beir,Arterioles have a larger lumen diameter than venules.,1.4617443084716797,tier2_dynamic,1.3565751314163208,13.373106718063354,1,0.0,0.0,0.0,0.0,0.0
+27,129,beir,Articles published in open access format are less likely to be cited than tradit,1.9011497497558594,tier2_dynamic,1.6412750482559204,13.876453161239624,1,0.0,0.0,0.0,0.0,0.0
+28,130,beir,Articles published in open access format are more likely to be cited than tradit,2.325773239135742,tier2_dynamic,1.3563849925994873,14.38082504272461,1,0.0,0.0,0.0,0.0,0.0
+29,132,beir,Aspirin inhibits the production of PGE2.,2.028942108154297,tier2_dynamic,1.078477144241333,14.885310411453247,1,0.0,0.0,0.0,0.0,0.0
+30,133,beir,Assembly of invadopodia is triggered by focal generation of phosphatidylinositol,1.7800331115722656,tier2_dynamic,0.9888700246810913,15.38891053199768,5,0.2,0.1,1.0,0.3391602052736161,1.0
+31,137,beir,Asymptomatic visual impairment screening in elderly populations does not lead to,2.2993087768554688,tier2_dynamic,1.2874679565429688,15.89342188835144,1,0.0,0.0,0.0,0.0,0.0
+32,141,beir,Auditory entrainment is strengthened when people see congruent visual and audito,2.2263526916503906,tier2_dynamic,1.4095556735992432,16.398382902145386,2,0.0,0.0,0.0,0.0,0.0
+33,142,beir,Autologous transplantation of mesenchymal stem cells causes a higher rate of opp,1.9855499267578125,tier2_dynamic,1.0828335285186768,16.902443408966064,1,0.0,0.0,0.0,0.0,0.0
+34,143,beir,Autologous transplantation of mesenchymal stem cells causes fewer opportunistic ,186.39111518859863,tier3_cloud,0.7123023,18.17355990409851,1,1.0,0.1,1.0,1.0,1.0
+35,146,beir,Autologous transplantation of mesenchymal stem cells has lower rates of rejectio,215.82651138305664,tier3_cloud,0.75046265,19.455201148986816,1,1.0,0.1,1.0,1.0,1.0
+36,148,beir,Autophagy declines in aged organisms.,2.1746158599853516,tier2_dynamic,0.830956220626831,19.95960307121277,1,0.0,0.0,0.0,0.0,0.0
+37,163,beir,Bariatric surgery has a positive impact on mental health.,2.069711685180664,tier2_dynamic,1.1435198783874512,20.46412944793701,1,0.0,0.0,0.0,0.0,0.0
+38,171,beir,Basophils counteract disease development in patients with systemic lupus erythem,2.1026134490966797,tier2_dynamic,1.2601639032363892,20.968616485595703,1,0.0,0.0,0.0,0.0,0.0
+39,179,beir,Birth-weight is positively associated with breast cancer.,191.79296493530273,tier3_cloud,0.75672877,22.257097244262695,4,1.0,0.4,1.0,0.9558295932317544,1.0
+40,180,beir,Blocking the interaction between TDP-43 and respiratory complex I proteins ND3 a,2.3856163024902344,tier2_dynamic,1.0916727781295776,22.761640787124634,1,0.0,0.0,0.0,0.0,0.0
+41,183,beir,Bone marrow cells contribute to adult macrophage compartments.,1.8963813781738281,tier2_dynamic,1.0303035974502563,23.26548147201538,1,0.0,0.0,0.0,0.0,0.0
+42,185,beir,Breast cancer development is determined exclusively by genetic factors.,2.1278858184814453,tier2_dynamic,0.7938286066055298,23.76996636390686,1,0.0,0.0,0.0,0.0,0.0
+43,198,beir,CCL19 is absent within dLNs.,2.531766891479492,tier2_dynamic,1.4518406391143799,24.27465033531189,1,0.0,0.0,0.0,0.0,0.0
+44,208,beir,CHEK2 is not associated with breast cancer.,2.2878646850585938,tier2_dynamic,0.9691278338432312,24.77904987335205,1,0.0,0.0,0.0,0.0,0.0
+45,212,beir,CR is associated with higher methylation age.,2.3975372314453125,tier2_dynamic,1.201188087463379,25.283536911010742,1,0.0,0.0,0.0,0.0,0.0
+46,213,beir,CRP is not predictive of postoperative mortality following Coronary Artery Bypas,2.1467208862304688,tier2_dynamic,1.2056118249893188,25.787938833236694,1,0.0,0.0,0.0,0.0,0.0
+47,216,beir,CX3CR1 on the Th2 cells impairs T cell survival,2.2535324096679688,tier2_dynamic,0.9550424814224243,26.292386293411255,1,0.0,0.0,0.0,0.0,0.0
+48,217,beir,CX3CR1 on the Th2 cells promotes T cell survival,189.99004364013672,tier3_cloud,0.65162206,27.544471502304077,1,1.0,0.1,1.0,1.0,1.0
+49,218,beir,CX3CR1 on the Th2 cells promotes airway inflammation.,188.32063674926758,tier3_cloud,0.7538265,28.950721502304077,1,1.0,0.1,1.0,1.0,1.0
+50,219,beir,CX3CR1 on the Th2 cells suppresses airway inflammation.,190.80376625061035,tier3_cloud,0.7458591,30.201765060424805,1,1.0,0.1,1.0,1.0,1.0
+51,230,beir,Carriers of the alcohol aldehyde dehydrogenase deficiency mutation drink less th,2.1398067474365234,tier2_dynamic,1.153977632522583,30.706117153167725,1,0.0,0.0,0.0,0.0,0.0
+52,232,beir,Cataract and trachoma are the primary cause of blindness in Southern Sudan.,2.3550987243652344,tier2_dynamic,1.289779543876648,31.210896730422974,1,0.0,0.0,0.0,0.0,0.0
+53,233,beir,Cell autonomous sex determination in somatic cells does not occur in Galliformes,2.2399425506591797,tier2_dynamic,1.0442142486572266,31.715054273605347,1,0.0,0.0,0.0,0.0,0.0
+54,236,beir,Cell autonomous sex determination in somatic cells occurs in Passeriformes.,1.4646053314208984,tier2_dynamic,0.951295018196106,32.21776032447815,1,1.0,0.1,1.0,1.0,1.0
+55,237,beir,Cells lacking clpC have a defect in sporulation efficiency in Bacillus subtilis.,1.8045902252197266,tier2_dynamic,1.257994294166565,32.72175621986389,1,0.0,0.0,0.0,0.0,0.0
+56,238,beir,Cells undergoing methionine restriction may activate miRNAs.,1.7194747924804688,tier2_dynamic,0.9099277853965759,33.22468018531799,1,0.0,0.0,0.0,0.0,0.0
+57,239,beir,Cellular aging closely links to an older appearance.,2.084016799926758,tier2_dynamic,0.910591185092926,33.72823739051819,1,0.0,0.0,0.0,0.0,0.0
+58,248,beir,Chenodeosycholic acid treatment increases whole-body energy expenditure.,2.0720958709716797,tier2_dynamic,1.3389588594436646,34.23284339904785,1,0.0,0.0,0.0,0.0,0.0
+59,249,beir,Chenodeosycholic acid treatment reduces whole-body energy expenditure.,1.85394287109375,tier2_dynamic,0.9750193357467651,34.73663663864136,1,1.0,0.3333333333333333,0.3333333333333333,0.5,0.0
+60,261,beir,"Chronic aerobic exercise alters endothelial function, improving vasodilating mec",2.3012161254882812,tier2_dynamic,1.0589991807937622,35.24081563949585,2,0.0,0.0,0.0,0.0,0.0
+61,268,beir,Cold exposure increases BAT recruitment.,2.199411392211914,tier2_dynamic,1.3485101461410522,35.74496650695801,1,0.0,0.0,0.0,0.0,0.0
+62,269,beir,Cold exposure reduces BAT recruitment.,1.642465591430664,tier2_dynamic,1.138028860092163,36.247710943222046,1,1.0,0.125,1.0,1.0,1.0
+63,274,beir,Combination nicotine replacement therapies with varenicline or bupropion lead to,2.1529197692871094,tier2_dynamic,1.3244282007217407,36.75224733352661,1,0.0,0.0,0.0,0.0,0.0
+64,275,beir,Combining phosphatidylinositide 3-kinase and MEK 1/2 inhibitors is effective at ,2.1467208862304688,tier2_dynamic,0.7907221913337708,37.2570903301239,3,0.0,0.0,0.0,0.0,0.0
+65,279,beir,Commelina yellow mottle virus' (ComYMV) genome consists of 7489 baise pairs.,1.9690990447998047,tier2_dynamic,1.1228132247924805,37.761268615722656,1,0.0,0.0,0.0,0.0,0.0
+66,294,beir,Crossover hot spots are not found within gene promoters in Saccharomyces cerevis,2.399921417236328,tier2_dynamic,0.9643556475639343,38.26597309112549,1,0.0,0.0,0.0,0.0,0.0
+67,295,beir,Crosstalk between dendritic cells (DCs) and innate lymphoid cells (ILCs) is impo,2.353668212890625,tier2_dynamic,0.970553994178772,38.77025842666626,1,0.0,0.0,0.0,0.0,0.0
+68,298,beir,Cytochrome c is released from the mitochondrial intermembrane space to cytosol d,2.4700164794921875,tier2_dynamic,0.7884007096290588,39.27452278137207,1,0.0,0.0,0.0,0.0,0.0
+69,300,beir,Cytosolic proteins bind to iron-responsive elements on mRNAs coding for DMT1. Cy,2.314329147338867,tier2_dynamic,1.2029392719268799,39.77914023399353,1,0.0,0.0,0.0,0.0,0.0
+70,303,beir,DMRT1 is a sex-determining gene that is epigenetically regulated by the MHM regi,2.4940967559814453,tier2_dynamic,1.1622560024261475,40.28394412994385,1,0.0,0.0,0.0,0.0,0.0
+71,312,beir,De novo assembly of sequence data has more specific contigs than unassembled seq,2.4116039276123047,tier2_dynamic,0.9253094792366028,40.7884259223938,1,0.0,0.0,0.0,0.0,0.0
+72,314,beir,Deamination of cytidine to uridine on the minus strand of viral DNA results in c,2.389192581176758,tier2_dynamic,1.1551095247268677,41.2933304309845,1,0.0,0.0,0.0,0.0,0.0
+73,324,beir,Deleting Raptor reduces G-CSF levels.,2.5482177734375,tier2_dynamic,1.3581562042236328,41.7979941368103,1,1.0,0.1111111111111111,1.0,1.0,1.0
+74,327,beir,Deletion of αvβ8 does not result in a spontaneous inflammatory phenotype.,2.340078353881836,tier2_dynamic,1.2508691549301147,42.302868366241455,1,0.0,0.0,0.0,0.0,0.0
+75,338,beir,Dexamethasone decreases risk of postoperative bleeding.,2.4442672729492188,tier2_dynamic,1.3525595664978027,42.80775332450867,1,0.0,0.0,0.0,0.0,0.0
+76,343,beir,Diabetic patients with acute coronary syndrome experience increased short-term a,2.22015380859375,tier2_dynamic,1.1086450815200806,43.311999559402466,2,0.0,0.0,0.0,0.0,0.0
+77,350,beir,Discrimination between the initiator and elongation tRNAs depends on the transla,1.9991397857666016,tier2_dynamic,1.0243113040924072,43.81558918952942,1,0.0,0.0,0.0,0.0,0.0
+78,354,beir,Downregulation and mislocalization of Scribble prevents cell transformation and ,2.3615360260009766,tier2_dynamic,1.1217455863952637,44.32009673118591,1,0.0,0.0,0.0,0.0,0.0
+79,362,beir,During the primary early antibody response activated B cells migrate toward the ,2.412080764770508,tier2_dynamic,1.1157735586166382,44.824989795684814,1,0.0,0.0,0.0,0.0,0.0
+80,380,beir,Enhanced early production of inflammatory chemokines improves viral control in t,2.401113510131836,tier2_dynamic,1.0015718936920166,45.329899072647095,1,0.0,0.0,0.0,0.0,0.0
+81,384,beir,Epidemiological disease burden from noncommunicable diseases is more prevalent i,2.246856689453125,tier2_dynamic,1.1261296272277832,45.833571434020996,1,0.0,0.0,0.0,0.0,0.0
+82,385,beir,Epigenetic modulating agents (EMAs) modulate antitumor immune response in a canc,2.520322799682617,tier2_dynamic,1.0528627634048462,46.337756872177124,2,0.0,0.0,0.0,0.0,0.0
+83,386,beir,Errors in peripheral IV drug administration are most common during bolus adminis,2.4535655975341797,tier2_dynamic,1.3117890357971191,46.84277939796448,1,0.0,0.0,0.0,0.0,0.0
+84,388,beir,Ethanol stress decreases the expression of IBP in bacteria.,1.8105506896972656,tier2_dynamic,0.8195049166679382,47.34561538696289,1,1.0,0.1111111111111111,1.0,1.0,1.0
+85,399,beir,Exposure to fine particulate air pollution is relate to anxiety prevalence.,1.7879009246826172,tier2_dynamic,1.3352572917938232,47.84845805168152,1,0.0,0.0,0.0,0.0,0.0
+86,410,beir,Febrile seizures increase the threshold for development of epilepsy.,2.2656917572021484,tier2_dynamic,1.298877239227295,48.352530002593994,1,0.0,0.0,0.0,0.0,0.0
+87,411,beir,Febrile seizures reduce the threshold for development of epilepsy.,2.3610591888427734,tier2_dynamic,1.3414740562438965,48.85757374763489,1,0.0,0.0,0.0,0.0,0.0
+88,415,beir,Female carriers of the Apolipoprotein E4 (APOE4) allele have increased risk for ,480.9446334838867,tier3_cloud,0.7188729,50.39918279647827,1,0.0,0.0,0.0,0.0,0.0
+89,421,beir,Flexible molecules experience greater steric hindrance in the tumor microenvirom,2.0656585693359375,tier2_dynamic,1.1594462394714355,50.90294861793518,1,0.0,0.0,0.0,0.0,0.0
+90,431,beir,FoxO3a activation in neuronal death is mediated by reactive oxygen species (ROS),2.202749252319336,tier2_dynamic,0.9695397615432739,51.40695381164551,1,0.0,0.0,0.0,0.0,0.0
+91,436,beir,Free histones are degraded by a Rad53-dependent mechanism once DNA has been repl,2.513408660888672,tier2_dynamic,0.8765311241149902,51.91171073913574,1,0.0,0.0,0.0,0.0,0.0
+92,437,beir,Functional consequences of genomic alterations due to Myelodysplastic syndrome (,191.20097160339355,tier3_cloud,0.69264936,53.16338086128235,1,0.0,0.0,0.0,0.0,0.0
+93,439,beir,Fz/PCP-dependent Pk localizes to the anterior membrane of neuroectoderm cells du,2.5484561920166016,tier2_dynamic,1.0629501342773438,53.668307304382324,1,0.0,0.0,0.0,0.0,0.0
+94,440,beir,Fz/PCP-dependent Pk localizes to the anterior membrane of notochord cells during,189.21303749084473,tier3_cloud,0.6275927,54.9360888004303,1,1.0,0.1,1.0,1.0,1.0
+95,443,beir,GATA-3 is important for hematopoietic stem cell (HSC) function.,2.7120113372802734,tier2_dynamic,0.9742928743362427,55.44145965576172,1,0.0,0.0,0.0,0.0,0.0
+96,452,beir,Gene expression does not vary appreciably across genetically identical cells.,2.548694610595703,tier2_dynamic,0.9233667850494385,55.9464156627655,2,0.5,0.1111111111111111,0.3333333333333333,0.3065735963827292,0.0
+97,475,beir,Glycolysis is one of the primary glycometabolic pathways in cells.,1.901388168334961,tier2_dynamic,0.8094846606254578,56.44995665550232,1,0.0,0.0,0.0,0.0,0.0
+98,478,beir,Golli-deficient T-cells prefer to differentiate into an anergic phenotype in the,2.3450851440429688,tier2_dynamic,0.9783108234405518,56.95351028442383,1,0.0,0.0,0.0,0.0,0.0
+99,491,beir,HNF4A mutations can cause diabetes in mutant carriers by the age of 14 years,2.010822296142578,tier2_dynamic,1.1364250183105469,57.45710849761963,1,0.0,0.0,0.0,0.0,0.0
+100,501,beir,Headaches are not correlated with cognitive impairment.,2.1202564239501953,tier2_dynamic,1.3765404224395752,57.96043944358826,1,0.0,0.0,0.0,0.0,0.0
+101,502,beir,Healthcare delivery efficiency in crowded delivery centers is impaired by improv,2.371549606323242,tier2_dynamic,1.5078232288360596,58.46443963050842,1,0.0,0.0,0.0,0.0,0.0
+102,507,beir,Helminths interfere with immune system control of macrophages activated by IL-4 ,1.8181800842285156,tier2_dynamic,1.13460111618042,58.96737241744995,1,0.0,0.0,0.0,0.0,0.0
+103,508,beir,Hematopoietic Stem Cell purification reaches purity rate of up to 50%.,189.1789436340332,tier3_cloud,0.6474714,60.21445178985596,1,0.0,0.0,0.0,0.0,0.0
+104,513,beir,High cardiopulmonary fitness causes increased mortality rate.,2.38800048828125,tier2_dynamic,1.24590265750885,60.71824860572815,1,0.0,0.0,0.0,0.0,0.0
+105,514,beir,High dietary calcium intakes are unnecessary for prevention of secondary hyperpa,2.310514450073242,tier2_dynamic,1.3409420251846313,61.2224280834198,1,0.0,0.0,0.0,0.0,0.0
+106,516,beir,High levels of CRP reduces the risk of exacerbations in chronic obstructive pulm,2.2733211517333984,tier2_dynamic,1.0259425640106201,61.7264289855957,1,0.0,0.0,0.0,0.0,0.0
+107,517,beir,High levels of copeptin decrease risk of diabetes.,2.826213836669922,tier2_dynamic,1.2667996883392334,62.23125433921814,1,0.0,0.0,0.0,0.0,0.0
+108,521,beir,High-sensitivity cardiac troponin T (HSCT-T) dosage may not be diagnostic if the,2.4101734161376953,tier2_dynamic,1.09266996383667,62.73497247695923,1,0.0,0.0,0.0,0.0,0.0
+109,525,beir,Histone demethylase recruitment and a transient decrease in histone methylation ,2.62451171875,tier2_dynamic,0.9097968339920044,63.24011254310608,1,0.0,0.0,0.0,0.0,0.0
+110,527,beir,Homozygous deletion of murine Sbds gene from osterix-expressing mesenchymal stem,2.698183059692383,tier2_dynamic,1.1363319158554077,63.74496340751648,1,0.0,0.0,0.0,0.0,0.0
+111,528,beir,Human T-lymphotropic virus type-I-associated myelopathy / tropical spastic parap,1.8258094787597656,tier2_dynamic,1.197041630744934,64.24779677391052,1,0.0,0.0,0.0,0.0,0.0
+112,532,beir,Hyperfibrinogenemia decreases rates of femoropopliteal bypass thrombosis.,2.292156219482422,tier2_dynamic,1.1532093286514282,64.75198459625244,1,0.0,0.0,0.0,0.0,0.0
+113,533,beir,Hyperfibrinogenemia increases rates of femoropopliteal bypass thrombosis.,2.009153366088867,tier2_dynamic,0.9820744395256042,65.25506258010864,1,1.0,0.2,1.0,1.0,1.0
+114,535,beir,Hypertension is frequently observed in type 1 diabetes patients.,2.7320384979248047,tier2_dynamic,0.8609269857406616,65.75986337661743,1,0.0,0.0,0.0,0.0,0.0
+115,536,beir,Hypocretin neurones induce panicprone state in rats.,2.4573802947998047,tier2_dynamic,1.2117390632629395,66.26377201080322,1,0.0,0.0,0.0,0.0,0.0
+116,539,beir,Hypoglycemia increases the risk of dementia.,2.378225326538086,tier2_dynamic,1.2414426803588867,66.76750993728638,1,0.0,0.0,0.0,0.0,0.0
+117,540,beir,Hypothalamic glutamate neurotransmission is crucial to energy balance.,2.666473388671875,tier2_dynamic,1.0587422847747803,67.27173185348511,2,0.0,0.0,0.0,0.0,0.0
+118,544,beir,IFIT1 restricts viral replication by sequestrating mis-capped viral RNAs.,2.3221969604492188,tier2_dynamic,1.0263237953186035,67.77535510063171,1,0.0,0.0,0.0,0.0,0.0
+119,549,beir,IRG1 has antiviral effects against neurotropic viruses.,2.2454261779785156,tier2_dynamic,1.1689457893371582,68.27916193008423,1,0.0,0.0,0.0,0.0,0.0
+120,551,beir,ITAM phosphorylation prevents the transfer of the T cell receptor (TCR) signal f,2.4046897888183594,tier2_dynamic,0.9929498434066772,68.78328490257263,1,0.0,0.0,0.0,0.0,0.0
+121,552,beir,IgA plasma cells that are specific for transglutaminase 2 accumulate in the duod,2.4945735931396484,tier2_dynamic,0.845907986164093,69.28714752197266,1,0.0,0.0,0.0,0.0,0.0
+122,554,beir,Immune complex triggered cell death leads to extracellular release of neutrophil,2.521038055419922,tier2_dynamic,0.8884197473526001,69.79120421409607,1,0.0,0.0,0.0,0.0,0.0
+123,560,beir,Immune responses result in the development of inflammatory Th17 cells and anti-i,2.5932788848876953,tier2_dynamic,0.774662435054779,70.29528617858887,1,0.0,0.0,0.0,0.0,0.0
+124,569,beir,"In adult tissue, most T cells are memory T cells.",2.4826526641845703,tier2_dynamic,0.8780861496925354,70.79897832870483,1,0.0,0.0,0.0,0.0,0.0
+125,575,beir,"In domesticated populations of Saccharomyces cerevisiae, whole chromosome aneupl",2.496004104614258,tier2_dynamic,1.0777523517608643,71.30319738388062,1,0.0,0.0,0.0,0.0,0.0
+126,577,beir,"In mice, P. chabaudi parasites are able to proliferate faster early in infection",2.4101734161376953,tier2_dynamic,1.1719043254852295,71.80728197097778,1,0.0,0.0,0.0,0.0,0.0
+127,578,beir,"In mouse models, the loss of CSF1R facilitates MOZ-TIF2-induced leuekmogenesis.",2.505064010620117,tier2_dynamic,1.0076886415481567,72.31158185005188,1,0.0,0.0,0.0,0.0,0.0
+128,587,beir,In transgenic mice harboring green florescent protein under the control of the S,2.4776458740234375,tier2_dynamic,1.1071908473968506,72.81574416160583,1,0.0,0.0,0.0,0.0,0.0
+129,589,beir,"In young and middle-aged adults, current or remote uses of ADHD medications do n",2.470254898071289,tier2_dynamic,1.159218192100525,73.31956434249878,1,0.0,0.0,0.0,0.0,0.0
+130,593,beir,Incidence of heart failure decreased by 10% in women since 1979.,2.434253692626953,tier2_dynamic,1.180550456047058,73.82323122024536,1,0.0,0.0,0.0,0.0,0.0
+131,597,beir,Incidence rates of cervical cancer have decreased.,2.3925304412841797,tier2_dynamic,1.2701144218444824,74.32713222503662,3,0.0,0.0,0.0,0.0,0.0
+132,598,beir,Incidence rates of cervical cancer have increased due to nationwide screening pr,190.68074226379395,tier3_cloud,0.76807106,75.57787942886353,1,1.0,0.1,0.14285714285714285,0.3333333333333333,0.0
+133,613,beir,Increased microtubule acetylation repairs LRRK2 Roc-COR domain mutation induced ,2.106904983520508,tier2_dynamic,1.1126987934112549,76.08120703697205,1,0.0,0.0,0.0,0.0,0.0
+134,619,beir,Increased vessel density along with a reduction in fibrosis decreases the effica,2.664327621459961,tier2_dynamic,1.178682804107666,76.58536911010742,2,0.0,0.0,0.0,0.0,0.0
+135,623,beir,Individuals with low serum vitamin D concentrations have increased risk of multi,2.399444580078125,tier2_dynamic,0.8492160439491272,77.08925199508667,1,0.0,0.0,0.0,0.0,0.0
+136,628,beir,Infection of human T-cell lymphotropic virus type 1 is most frequent in individu,2.2051334381103516,tier2_dynamic,0.974746823310852,77.59282970428467,1,0.0,0.0,0.0,0.0,0.0
+137,636,beir,"Inositol lipid 3-phosphatase PTEN converts Ptdlns(3,4)P 2 into phosphatidylinosi",2.9785633087158203,tier2_dynamic,1.0673028230667114,78.0977053642273,1,0.0,0.0,0.0,0.0,0.0
+138,637,beir,Input from  mental and physical health care professionals is effective at decrea,2.6214122772216797,tier2_dynamic,1.4441933631896973,78.60200786590576,1,0.0,0.0,0.0,0.0,0.0
+139,641,beir,Insomnia can be effectively treated with cognitive behavioral therapy.,2.653837203979492,tier2_dynamic,1.3602757453918457,79.10630226135254,2,0.0,0.0,0.0,0.0,0.0
+140,644,beir,Insulin increases risk of severe kidney failure.,2.3424625396728516,tier2_dynamic,1.0276000499725342,79.61058211326599,1,0.0,0.0,0.0,0.0,0.0
+141,649,beir,Integrating classroom-based collaborative learning with Web-based collaborative ,2.5701522827148438,tier2_dynamic,1.763655662536621,80.11450362205505,1,0.0,0.0,0.0,0.0,0.0
+142,659,beir,Ivermectin is used to treat lymphatic filariasis.,2.912759780883789,tier2_dynamic,1.3421083688735962,80.61897921562195,1,0.0,0.0,0.0,0.0,0.0
+143,660,beir,Ivermectin is used to treat onchocerciasis.,3.081083297729492,tier2_dynamic,1.349141001701355,81.12345576286316,1,0.0,0.0,0.0,0.0,0.0
+144,674,beir,LDL cholesterol has no involvement in the development of cardiovascular disease.,2.711057662963867,tier2_dynamic,1.2193793058395386,81.62794756889343,1,0.0,0.0,0.0,0.0,0.0
+145,684,beir,Lack of clpC does not affect sporulation efficiency in Bacillus subtilis cells.,186.5851879119873,tier3_cloud,0.6594142,82.87152886390686,1,1.0,0.1,1.0,1.0,1.0
+146,690,beir,Less than 10% of the gabonese children with Schimmelpenning-Feuerstein-Mims synd,3.2160282135009766,tier2_dynamic,1.2717390060424805,83.37599658966064,1,0.0,0.0,0.0,0.0,0.0
+147,691,beir,Leukemia associated Rho guanine nucleotide-exchange factor represses RhoA in res,2.747058868408203,tier2_dynamic,1.2002981901168823,83.88014912605286,1,0.0,0.0,0.0,0.0,0.0
+148,692,beir,Leuko-increased blood increases infectious complications in red blood cell trans,2.8429031372070312,tier2_dynamic,1.1046218872070312,84.38435316085815,1,0.0,0.0,0.0,0.0,0.0
+149,693,beir,Leuko-reduced blood reduces infectious complications in red blood cell transfusi,2.7832984924316406,tier2_dynamic,0.8153043985366821,84.88845324516296,1,1.0,0.1111111111111111,1.0,1.0,1.0
+150,700,beir,Localization of PIN1 in the Arabidopsis embryo does not require VPS9a,2.0923614501953125,tier2_dynamic,1.2573187351226807,85.39173197746277,1,0.0,0.0,0.0,0.0,0.0
+151,702,beir,Localization of PIN1 in the roots of Arabidopsis does not require VPS9a,2.803802490234375,tier2_dynamic,0.7641301155090332,85.8965847492218,1,1.0,0.25,0.5,0.6309297535714575,0.0
+152,715,beir,Low expression of miR7a does represses target genes and exerts a biological func,2.7840137481689453,tier2_dynamic,0.9290971159934998,86.40077638626099,1,0.0,0.0,0.0,0.0,0.0
+153,716,beir,Low expression of miR7a exerts a biological function in testis.,191.6031837463379,tier3_cloud,0.6825894,87.65039801597595,1,0.0,0.0,0.0,0.0,0.0
+154,718,beir,Low nucleosome occupancy correlates with low methylation levels across species.,2.805948257446289,tier2_dynamic,0.9661701917648315,88.15489983558655,1,0.0,0.0,0.0,0.0,0.0
+155,721,beir,Lupus-prone mice infected with curliproducing bacteria have higher autoantibody ,3.6020278930664062,tier2_dynamic,1.1331371068954468,88.65982580184937,1,0.0,0.0,0.0,0.0,0.0
+156,723,beir,Ly49Q directs the organization of neutrophil migration to inflammation sites by ,2.566814422607422,tier2_dynamic,0.9100430011749268,89.16380190849304,1,0.0,0.0,0.0,0.0,0.0
+157,727,beir,Ly6C hi monocytes have a lower inflammatory capacity compared to their Ly6C lo c,2.5887489318847656,tier2_dynamic,0.9665395021438599,89.66775488853455,1,1.0,0.125,0.5,0.6309297535714575,0.0
+158,728,beir,Ly6C hi monocytes have a lower inflammatory capacity than Ly6C lo monocytes.,188.10772895812988,tier3_cloud,0.6501733,90.91251683235168,2,1.0,0.2,0.5,0.6509209298071326,0.0
+159,729,beir,Lymphadenopathy is observed in knockin mouse lacking the SHP-2 MAPK pathway.,2.206087112426758,tier2_dynamic,1.1247146129608154,91.41615867614746,1,0.0,0.0,0.0,0.0,0.0
+160,742,beir,Macrolides have no protective effect against myocardial infarction.,2.835988998413086,tier2_dynamic,1.1812005043029785,91.92032623291016,1,0.0,0.0,0.0,0.0,0.0
+161,743,beir,Macrolides protect against myocardial infarction.,2.5827884674072266,tier2_dynamic,1.0393918752670288,92.42434906959534,1,0.0,0.0,0.0,0.0,0.0
+162,744,beir,Macropinocytosis contributes to a cell's supply of amino acids via the intracell,2.468109130859375,tier2_dynamic,1.191443681716919,92.92802786827087,1,0.0,0.0,0.0,0.0,0.0
+163,756,beir,Many proteins in human cells can be post-translationally modified at lysine resi,2.2361278533935547,tier2_dynamic,1.1074931621551514,93.43131470680237,1,0.0,0.0,0.0,0.0,0.0
+164,759,beir,Mathematical models predict that using Artemisinin-based combination therapy ove,2.9981136322021484,tier2_dynamic,0.9795874953269958,93.93571591377258,1,0.0,0.0,0.0,0.0,0.0
+165,768,beir,Mercaptopurine is anabolized into the inactive methylmercaptopurine by thiopurin,2.7573108673095703,tier2_dynamic,1.3496336936950684,94.43964505195618,1,0.0,0.0,0.0,0.0,0.0
+166,770,beir,Metastatic colorectal cancer treated with a single agent fluoropyrimidines resul,2.9888153076171875,tier2_dynamic,1.0332889556884766,94.9442811012268,1,0.0,0.0,0.0,0.0,0.0
+167,775,beir,Mice defective for deoxyribonucleic acid (DNA) polymerase I (polI) reveal increa,2.9747486114501953,tier2_dynamic,1.273038625717163,95.44899773597717,1,0.0,0.0,0.0,0.0,0.0
+168,781,beir,Mice that lack Interferon-γ or its receptor exhibit high resistance to experimen,2.542734146118164,tier2_dynamic,0.8185542821884155,95.95276474952698,1,0.0,0.0,0.0,0.0,0.0
+169,783,beir,Mice without IFN-γ or its receptor are resistant to EAM induced with α-MyHC/CFA.,2.8502941131591797,tier2_dynamic,0.8740239143371582,96.4573302268982,1,1.0,0.125,0.3333333333333333,0.5,0.0
+170,784,beir,MicroRNA is involved in the regulation of Neural Stem Cell (NSC) differentiation,2.2535324096679688,tier2_dynamic,0.7751656770706177,96.9609317779541,1,0.0,0.0,0.0,0.0,0.0
+171,785,beir,Microarray results from culture-amplified mixtures of serotypes correlate poorly,2.969503402709961,tier2_dynamic,1.2311692237854004,97.46522092819214,1,0.0,0.0,0.0,0.0,0.0
+172,793,beir,Mitochondria are uninvolved in apoptosis.,2.6929378509521484,tier2_dynamic,0.7681158781051636,97.96927881240845,1,0.0,0.0,0.0,0.0,0.0
+173,800,beir,Modifying the epigenome in the brain affects the normal human aging process by a,193.6013698577881,tier3_cloud,0.7825636,99.22364640235901,1,1.0,0.1,0.5,0.6309297535714575,0.0
+174,805,beir,Monoclonal antibody targeting of N-cadherin inhibits metastasis.,2.6624202728271484,tier2_dynamic,0.9852163791656494,99.7278163433075,1,0.0,0.0,0.0,0.0,0.0
+175,808,beir,Most termination events in Okazaki fragments are sequence specific.,2.9430389404296875,tier2_dynamic,1.451876163482666,100.23211216926575,1,0.0,0.0,0.0,0.0,0.0
+176,811,beir,Mutant mice lacking SVCT2 have greatly increased ascorbic acid levels in both br,2.659320831298828,tier2_dynamic,1.1639153957366943,100.73580765724182,1,0.0,0.0,0.0,0.0,0.0
+177,814,beir,"Mutations in G-Beta protein GNB2 are present in many cancers, resulting in loss ",2.8035640716552734,tier2_dynamic,1.0926048755645752,101.24025559425354,1,0.0,0.0,0.0,0.0,0.0
+178,820,beir,N-terminal cleavage increases success identifying transcription start sites.,2.999544143676758,tier2_dynamic,0.9178074598312378,101.7446038722992,1,0.0,0.0,0.0,0.0,0.0
+179,821,beir,N-terminal cleavage reduces success identifying transcription start sites.,2.596616744995117,tier2_dynamic,0.9222860932350159,102.2485921382904,1,0.0,0.0,0.0,0.0,0.0
+180,823,beir,N348I mutations cause resistance to zidovudine (AZT).,2.9439926147460938,tier2_dynamic,1.2139503955841064,102.75308012962341,1,0.0,0.0,0.0,0.0,0.0
+181,830,beir,NF2 (Merlin) causes phosphorylation and subsequent cytoplasmic sequestration of ,2.804994583129883,tier2_dynamic,1.0723415613174438,103.25726175308228,1,0.0,0.0,0.0,0.0,0.0
+182,831,beir,NF2 (Merlin) prevents phosphorylation and subsequent cytoplasmic sequestration o,2.921581268310547,tier2_dynamic,0.8402988314628601,103.76173543930054,1,0.0,0.0,0.0,0.0,0.0
+183,832,beir,NFAT4 activation requires IP3R-mediated Ca2+ mobilization.,2.9404163360595703,tier2_dynamic,1.1787813901901245,104.26642274856567,1,0.0,0.0,0.0,0.0,0.0
+184,834,beir,NOX2-independent pathways can generate peroxynitrite by reacting with nitrogen i,2.7310848236083984,tier2_dynamic,1.2951946258544922,104.77079749107361,1,0.0,0.0,0.0,0.0,0.0
+185,837,beir,NR5A2 is important in development of endometrial tissues.,3.0698776245117188,tier2_dynamic,1.2564736604690552,105.27527379989624,1,0.0,0.0,0.0,0.0,0.0
+186,839,beir,Nanoparticles can be targeted against specific cell types by incorporating aptam,3.2014846801757812,tier2_dynamic,1.0120952129364014,105.77964949607849,1,0.0,0.0,0.0,0.0,0.0
+187,845,beir,Neutrophil extracellular traps (NETs) are released by ANCA-stimulated neutrophil,187.8983974456787,tier3_cloud,0.66989803,107.02990818023682,1,1.0,0.1,0.25,0.43067655807339306,0.0
+188,847,beir,New drugs for tuberculosis often do not penetrate the necrotic portion of a tube,2.620220184326172,tier2_dynamic,0.9310543537139893,107.53379726409912,1,0.0,0.0,0.0,0.0,0.0
+189,852,beir,Non-invasive ventilation use should be decreased if there is inadequate response,2.827167510986328,tier2_dynamic,1.3182224035263062,108.03832149505615,1,0.0,0.0,0.0,0.0,0.0
+190,859,beir,Normal expression of RUNX1 has tumor-promoting effects.,2.8390884399414062,tier2_dynamic,1.1400561332702637,108.54273223876953,1,0.0,0.0,0.0,0.0,0.0
+191,870,beir,Obesity decreases life quality.,192.90733337402344,tier3_cloud,0.65926015,109.80309748649597,1,0.0,0.0,0.0,0.0,0.0
+192,873,beir,Obesity is determined solely by environmental factors.,189.33916091918945,tier3_cloud,0.55708367,111.05209517478943,5,0.4,0.2,0.3333333333333333,0.2716774977597197,0.0
+193,879,beir,Occupancy of ribosomes by IncRNAs do not make functional peptides.,2.973794937133789,tier2_dynamic,1.1293907165527344,111.55682134628296,1,0.0,0.0,0.0,0.0,0.0
+194,880,beir,Occupancy of ribosomes by IncRNAs mirror 5 0-UTRs,2.8333663940429688,tier2_dynamic,0.7591476440429688,112.06134724617004,1,1.0,0.16666666666666666,0.3333333333333333,0.5,0.0
+195,882,beir,Omnivores produce less trimethylamine N-oxide from dietary I-carnitine than vege,2.811431884765625,tier2_dynamic,1.3726860284805298,112.56537985801697,1,0.0,0.0,0.0,0.0,0.0
+196,887,beir,Only a minority of cells survive development after differentiation into stress-r,189.46146965026855,tier3_cloud,0.5036584,113.81220364570618,1,0.0,0.0,0.0,0.0,0.0
+197,903,beir,PD-1 triggering on monocytes reduces IL-10 production by monocytes.,3.3326148986816406,tier2_dynamic,1.0221102237701416,114.31733417510986,1,0.0,0.0,0.0,0.0,0.0
+198,904,beir,PDPN promotes efficient motility along stromal surfaces by activating the C-type,3.2262802124023438,tier2_dynamic,0.9438426494598389,114.82224225997925,1,0.0,0.0,0.0,0.0,0.0
+199,907,beir,PGE 2 promotes intestinal tumor growth by altering the expression of tumor suppr,3.083944320678711,tier2_dynamic,0.846737265586853,115.32671523094177,1,0.0,0.0,0.0,0.0,0.0
+200,911,beir,PKG-la plays an essential role in expression of pain hypersensitivity in PGK-la ,3.545999526977539,tier2_dynamic,1.2725000381469727,115.83214020729065,1,0.0,0.0,0.0,0.0,0.0
+201,913,beir,PPAR-RXRs are inhibited by PPAR ligands.,2.791881561279297,tier2_dynamic,1.190278172492981,116.33668541908264,1,0.0,0.0,0.0,0.0,0.0
+202,914,beir,PPAR-RXRs can be activated by PPAR ligands.,3.431558609008789,tier2_dynamic,1.0469129085540771,116.84155583381653,1,0.0,0.0,0.0,0.0,0.0
+203,921,beir,Participating in six months of physical activity improves cognitive functioning.,3.2699108123779297,tier2_dynamic,1.0956389904022217,117.3467288017273,1,0.0,0.0,0.0,0.0,0.0
+204,922,beir,Patients in stable partnerships have a faster progression from HIV to AIDS.,3.251791000366211,tier2_dynamic,1.1155998706817627,117.85134840011597,1,0.0,0.0,0.0,0.0,0.0
+205,936,beir,Peroxynitrite is required for nitration of TCR/CD8.,3.093242645263672,tier2_dynamic,1.42452073097229,118.35551023483276,1,0.0,0.0,0.0,0.0,0.0
+206,956,beir,Pleiotropic coupling of GLP-1R to intracellular effectors promotes distinct prof,2.6307106018066406,tier2_dynamic,1.158170223236084,118.85957360267639,1,0.0,0.0,0.0,0.0,0.0
+207,957,beir,Podocytes are motile and migrate in the presence of injury.,2.9571056365966797,tier2_dynamic,1.2940096855163574,119.36421918869019,1,0.0,0.0,0.0,0.0,0.0
+208,960,beir,Polymeal nutrition reduces cardiovascular mortality.,2.918243408203125,tier2_dynamic,1.070817232131958,119.86844944953918,1,0.0,0.0,0.0,0.0,0.0
+209,967,beir,Pretreatment with the Arp2/3 inhibitor CK-666 affects lamelliopodia formation.,3.160238265991211,tier2_dynamic,1.284595251083374,120.3737325668335,2,0.0,0.0,0.0,0.0,0.0
+210,971,beir,Primary cervical cancer screening with HPV detection has higher longitudinal sen,188.8113021850586,tier3_cloud,0.8389149,121.62602496147156,4,1.0,0.4,0.5,0.7315682114753617,0.0
+211,975,beir,Primary pro-inflammatory cytokines induce secondary pro- and anti-inflammatory m,2.862691879272461,tier2_dynamic,1.0013597011566162,122.12999939918518,1,0.0,0.0,0.0,0.0,0.0
+212,982,beir,Proteins synthesized at the growth cone are ubiquitinated at a higher rate than ,3.6923885345458984,tier2_dynamic,1.2036590576171875,122.63608407974243,1,0.0,0.0,0.0,0.0,0.0
+213,985,beir,Pseudogene PTENP1 regulates the expression of PTEN by functioning as an miRNA de,3.4303665161132812,tier2_dynamic,0.9274052977561951,123.14153933525085,1,0.0,0.0,0.0,0.0,0.0
+214,993,beir,Pyridostatin destabilizes the G - quadruplex in the telomeric region.,3.4677982330322266,tier2_dynamic,1.3381459712982178,123.64771151542664,1,0.0,0.0,0.0,0.0,0.0
+215,1012,beir,Radioiodine treatment of non-toxic multinodular goitre reduces thyroid volume.,3.8399696350097656,tier2_dynamic,1.4034678936004639,124.15374898910522,1,0.0,0.0,0.0,0.0,0.0
+216,1014,beir,Rapamycin decreases the concentration of triacylglycerols in fruit flies.,3.4942626953125,tier2_dynamic,1.2996997833251953,124.65897154808044,1,0.0,0.0,0.0,0.0,0.0
+217,1019,beir,Rapid phosphotransfer rates govern fidelity in two component systems,3.442049026489258,tier2_dynamic,1.4628900289535522,125.16446685791016,1,0.0,0.0,0.0,0.0,0.0
+218,1020,beir,Rapid up-regulation and higher basal expression of interferon-induced genes incr,191.33710861206055,tier3_cloud,0.68255043,126.41715145111084,1,1.0,0.1,0.5,0.6309297535714575,0.0
+219,1021,beir,Rapid up-regulation and higher basal expression of interferon-induced genes redu,188.88282775878906,tier3_cloud,0.68304324,127.67028594017029,1,1.0,0.1,0.5,0.6309297535714575,0.0
+220,1024,beir,Recurrent mutations occur frequently within CTCF anchor sites adjacent to oncoge,3.274679183959961,tier2_dynamic,1.0417511463165283,128.1755599975586,1,0.0,0.0,0.0,0.0,0.0
+221,1029,beir,Reduced responsiveness to interleukin-2 in regulatory T cells is associated with,258.2440376281738,tier3_cloud,0.7989543,129.6772813796997,3,1.0,0.3,1.0,0.9060254355346823,1.0
+222,1041,beir,Replacement of histone H2A with H2A.Z slows gene activation in yeasts by stabili,244.5354461669922,tier3_cloud,0.8201536,131.34212493896484,2,0.5,0.1,0.1,0.17723928678404774,0.0
+223,1049,beir,Ribosomopathies have a low degree of cell and tissue specific pathology.,3.263235092163086,tier2_dynamic,0.8971549272537231,131.8468050956726,1,0.0,0.0,0.0,0.0,0.0
+224,1062,beir,S-nitrosylated GAPDH physiologically transnitrosylates histone deacetylases.,2.9680728912353516,tier2_dynamic,0.8392412662506104,132.35130167007446,1,1.0,0.16666666666666666,1.0,1.0,1.0
+225,1086,beir,Sildenafil improves erectile function in men who experience sexual dysfunction a,2.8798580169677734,tier2_dynamic,1.3290295600891113,132.85555744171143,1,0.0,0.0,0.0,0.0,0.0
+226,1088,beir,Silencing of Bcl2 is important for the maintenance and progression of tumors.,3.017425537109375,tier2_dynamic,1.1109590530395508,133.36005473136902,1,0.0,0.0,0.0,0.0,0.0
+227,1089,beir,Smc5/6 engagment drives the activation of SUMO E3 ligase Mms21 by ATP-dependent ,3.223896026611328,tier2_dynamic,1.1029291152954102,133.86442828178406,1,0.0,0.0,0.0,0.0,0.0
+228,1099,beir,Statins decrease blood cholesterol.,213.09423446655273,tier3_cloud,0.7441352,135.29933547973633,1,1.0,0.1,0.25,0.43067655807339306,0.0
+229,1100,beir,Statins increase blood cholesterol.,2.8421878814697266,tier2_dynamic,0.7507890462875366,135.8034634590149,1,2.0,1.0,1.0,1.6309297535714575,1.0
+230,1104,beir,Stroke patients with prior use of direct oral anticoagulants have a lower risk o,3.0159950256347656,tier2_dynamic,1.2006616592407227,136.30771017074585,1,0.0,0.0,0.0,0.0,0.0
+231,1107,beir,Subcutaneous fat depots undergo extensive browning processes after cold exposure,4.632234573364258,tier2_dynamic,1.3877203464508057,136.8136703968048,1,0.0,0.0,0.0,0.0,0.0
+232,1110,beir,Suboptimal nutrition is not predictive of chronic disease,275.8200168609619,tier3_cloud,0.5779402,138.3149962425232,1,0.0,0.0,0.0,0.0,0.0
+233,1121,beir,Synaptic activity enhances local release of brain derived neurotrophic factor fr,268.5568332672119,tier3_cloud,0.57886595,139.85852003097534,1,1.0,0.1,1.0,1.0,1.0
+234,1130,beir,T regulatory cells (tTregs) lacking αvβ8 are more adept at suppressing pathogeni,3.051280975341797,tier2_dynamic,0.8342963457107544,140.36281514167786,1,0.0,0.0,0.0,0.0,0.0
+235,1132,beir,TCR/CD3 microdomains are a required to induce the immunologic synapse to activat,212.88371086120605,tier3_cloud,0.65929264,141.78720235824585,2,0.5,0.1,0.2,0.23719771276929622,0.0
+236,1137,beir,TNFAIP3 is a tumor suppressor in glioblastoma.,2.913951873779297,tier2_dynamic,1.049415111541748,142.29114508628845,1,0.0,0.0,0.0,0.0,0.0
+237,1140,beir,Taking 400mg of α-tocopheryl acetate helps to prevent prostate cancer.,3.1731128692626953,tier2_dynamic,1.0354329347610474,142.7958333492279,1,0.0,0.0,0.0,0.0,0.0
+238,1144,beir,Taxation of sugar-sweetened beverages had no effect on the incidence rate of typ,3.205537796020508,tier2_dynamic,1.3222322463989258,143.30052256584167,1,0.0,0.0,0.0,0.0,0.0
+239,1146,beir,Teaching hospitals do not provide better care than non-teaching hospitals.,3.6072731018066406,tier2_dynamic,1.0082426071166992,143.80660891532898,1,1.0,0.16666666666666666,1.0,1.0,1.0
+240,1150,beir,Tetraspanin-3 is a causative factor in the development of acute myelogenous leuk,3.3082962036132812,tier2_dynamic,1.1532844305038452,144.31232500076294,1,0.0,0.0,0.0,0.0,0.0
+241,1163,beir,The DdrB protein from Deinococcus radiodurans is an alternative SSB.,5.217075347900391,tier2_dynamic,1.3229050636291504,144.81952953338623,1,0.0,0.0,0.0,0.0,0.0
+242,1175,beir,The PPR MDA5 has two N-terminal CARD domains.,3.6394596099853516,tier2_dynamic,1.4325652122497559,145.32493686676025,1,0.0,0.0,0.0,0.0,0.0
+243,1179,beir,The PRR MDA5 has a central DExD/H RNA helices domain.,3.910064697265625,tier2_dynamic,1.1119357347488403,145.83046317100525,1,0.0,0.0,0.0,0.0,0.0
+244,1180,beir,The PRR MDA5 is a sensor of RNA virus infection.,3.0889511108398438,tier2_dynamic,1.0862970352172852,146.33489656448364,1,0.0,0.0,0.0,0.0,0.0
+245,1185,beir,The US health care system can save up to $750 million if 7% of patients waiting ,3.189563751220703,tier2_dynamic,1.3522535562515259,146.83971643447876,1,0.0,0.0,0.0,0.0,0.0
+246,1187,beir,The YAP1 and TEAD complex tanslocates into the nucleus where it interacts with t,3.980875015258789,tier2_dynamic,0.7562568187713623,147.3456907272339,1,0.0,0.0,0.0,0.0,0.0
+247,1191,beir,The amount of publicly available DNA data doubles every 10 years.,3.605365753173828,tier2_dynamic,1.346876621246338,147.85144782066345,1,0.0,0.0,0.0,0.0,0.0
+248,1194,beir,The arm density of TatAd complexes is due to structural rearrangements within Cl,4.673480987548828,tier2_dynamic,1.4049773216247559,148.3581748008728,1,0.0,0.0,0.0,0.0,0.0
+249,1196,beir,The availability of safe places to study is effective at decreasing homelessness,3.9637088775634766,tier2_dynamic,0.7677021026611328,148.86381268501282,1,0.0,0.0,0.0,0.0,0.0
+250,1197,beir,The availability of safe places to study is not effective at decreasing homeless,3.713846206665039,tier2_dynamic,0.9039114117622375,149.3691246509552,1,0.0,0.0,0.0,0.0,0.0
+251,1199,beir,The benefits of colchicine were achieved with effective widespread use of second,3.3261775970458984,tier2_dynamic,1.2325773239135742,149.87428641319275,1,0.0,0.0,0.0,0.0,0.0
+252,1200,beir,The binding orientation of the ML-SA1 activator at hTRPML2 is different from the,3.8170814514160156,tier2_dynamic,1.1723499298095703,150.379789352417,1,0.0,0.0,0.0,0.0,0.0
+253,1202,beir,The center of the granuloma in an immune cell induces a pro-inflammatory immune ,300.80580711364746,tier3_cloud,0.6455096,151.86044573783875,1,1.0,0.1,0.5,0.6309297535714575,0.0
+254,1204,beir,The combination of H3K4me3 and H3K79me2 is found in quiescent hair follicle stem,3.1833648681640625,tier2_dynamic,1.2367454767227173,152.36494517326355,1,0.0,0.0,0.0,0.0,0.0
+255,1207,beir,The composition of myosin-II isoform switches from the polarizable B isoform to ,3.742218017578125,tier2_dynamic,1.169596552848816,152.8705575466156,1,0.0,0.0,0.0,0.0,0.0
+256,1213,beir,The deregulated and prolonged activation of monocytes has deleterious effects in,3.9806365966796875,tier2_dynamic,0.8506413102149963,153.37688994407654,1,0.0,0.0,0.0,0.0,0.0
+257,1216,beir,The extracellular domain of TMEM27 is cleaved in human beta cells.,3.496408462524414,tier2_dynamic,1.0864652395248413,153.88261222839355,1,0.0,0.0,0.0,0.0,0.0
+258,1221,beir,The genomic aberrations found in matasteses are very similar to those found in t,3.488302230834961,tier2_dynamic,1.1982989311218262,154.38790559768677,1,0.0,0.0,0.0,0.0,0.0
+259,1225,beir,The locus rs647161 is associated with colorectal carcinoma.,3.9534568786621094,tier2_dynamic,1.0311912298202515,154.89395141601562,1,0.0,0.0,0.0,0.0,0.0
+260,1226,beir,"The loss of the TET protein functions may have dire biological consequences, suc",191.52498245239258,tier3_cloud,0.6281004,156.14742922782898,1,0.0,0.0,0.0,0.0,0.0
+261,1232,beir,The minor G allele of FOXO3 is related to more severe symptoms of Crohn's Diseas,3.1969547271728516,tier2_dynamic,1.075258731842041,156.65201377868652,1,0.0,0.0,0.0,0.0,0.0
+262,1241,beir,The myocardial lineage develops from cardiac progenitors of mesodermal origin.,3.7109851837158203,tier2_dynamic,0.7959343791007996,157.1576714515686,1,0.0,0.0,0.0,0.0,0.0
+263,1245,beir,The one-child policy has been successful in lowering population growth.,3.4728050231933594,tier2_dynamic,1.300317406654358,157.66296696662903,1,0.0,0.0,0.0,0.0,0.0
+264,1259,beir,The relationship between a breast cancer patient's capacity to metabolize tamoxi,203.58729362487793,tier3_cloud,0.70405865,158.92374563217163,1,1.0,0.1,0.5,0.6309297535714575,0.0
+265,1262,beir,The repair of Cas9-induced double strand breaks in human DNA is error-prone.,3.864288330078125,tier2_dynamic,0.8717951774597168,159.4294228553772,1,0.0,0.0,0.0,0.0,0.0
+266,1266,beir,The risk of breast cancer among parous women increases with placental weight of ,188.92860412597656,tier3_cloud,0.70837736,160.681955575943,1,1.0,0.1,0.2,0.38685280723454163,0.0
+267,1270,beir,The risk of male prisoners harming themselves is ten times that of female prison,196.5775489807129,tier3_cloud,0.509773,161.943101644516,1,1.0,0.1,1.0,1.0,1.0
+268,1271,beir,The severity of cardiac involvement in amyloidosis can be described by the degre,4.070520401000977,tier2_dynamic,1.404632568359375,162.4489188194275,1,0.0,0.0,0.0,0.0,0.0
+269,1272,beir,The single flash-evoked ERG b-wave is generated by activity of ON-bipolar cells.,191.03765487670898,tier3_cloud,0.45057347,163.70112252235413,1,0.0,0.0,0.0,0.0,0.0
+270,1273,beir,The sliding activity of kinesin-8 protein Kip3 promotes bipolar spindle assembly,4.04047966003418,tier2_dynamic,0.8343744277954102,164.20754146575928,1,0.0,0.0,0.0,0.0,0.0
+271,1274,beir,The tip of the inner tube of the toxic type VI secretion system (T6SS) antibacte,3.831148147583008,tier2_dynamic,1.155681848526001,164.7136356830597,3,0.0,0.0,0.0,0.0,0.0
+272,1278,beir,The treatment of cancer patients with co-IR blockade does not cause any adverse ,3.963947296142578,tier2_dynamic,1.3425252437591553,165.21978092193604,1,0.0,0.0,0.0,0.0,0.0
+273,1279,beir,The treatment of cancer patients with co-IR blockade precipitates adverse autoim,3.076314926147461,tier2_dynamic,0.824878454208374,165.72448992729187,1,1.0,0.3333333333333333,1.0,1.0,1.0
+274,1280,beir,"The ureABIEFGH gene cluster encodes urease maturation proteins : UreD/UreH, UreE",189.95285034179688,tier3_cloud,0.7053492,166.97947120666504,1,0.0,0.0,0.0,0.0,0.0
+275,1281,beir,The ureABIEFGH gene cluster is induced by nickel (II) ion.,191.82968139648438,tier3_cloud,0.6943542,168.2290186882019,1,1.0,0.1,0.1111111111111111,0.3010299956639812,0.0
+276,1282,beir,Therapeutic use of the drug Dapsone to treat pyoderma gangrenous is based on ane,4.207372665405273,tier2_dynamic,1.4786148071289062,168.73547768592834,1,0.0,0.0,0.0,0.0,0.0
+277,1290,beir,There is an inverse relationship between hip fractures and statin use.,196.27809524536133,tier3_cloud,0.77052486,169.99610495567322,1,1.0,0.1,1.0,1.0,1.0
+278,1292,beir,There is no association between HNF4A mutations and diabetes risks.,3.829479217529297,tier2_dynamic,1.2905620336532593,170.50206565856934,1,0.0,0.0,0.0,0.0,0.0
+279,1298,beir,Thigh-length graduated compression stockings (GCS) did not reduce deep vein thro,3.437042236328125,tier2_dynamic,1.0816888809204102,171.00696206092834,1,0.0,0.0,0.0,0.0,0.0
+280,1303,beir,Tirasemtiv has no effect on fast-twitch muscle.,192.22331047058105,tier3_cloud,0.38205892,172.33557844161987,1,1.0,0.1,1.0,1.0,1.0
+281,1316,beir,Transferred UCB T cells acquire a memory-like phenotype in recipients.,4.068136215209961,tier2_dynamic,1.001957654953003,172.84184169769287,1,0.0,0.0,0.0,0.0,0.0
+282,1319,beir,Transplanted human glial cells can differentiate within the host animal.,191.67113304138184,tier3_cloud,0.5722996,174.09478998184204,1,1.0,0.1,1.0,1.0,1.0
+283,1320,beir,Transplanted human glial progenitor cells are incapable of forming a neural netw,206.99620246887207,tier3_cloud,0.6254921,175.3595507144928,1,1.0,0.1,1.0,1.0,1.0
+284,1332,beir,Tumor necrosis factor alpha (TNF-α) and interleukin-1 (IL-1) are pro-inflammator,3.0863285064697266,tier2_dynamic,0.784697949886322,175.8639714717865,1,0.0,0.0,0.0,0.0,0.0
+285,1335,beir,UCB T cells maintain high TCR diversity after transplantation.,3.8094520568847656,tier2_dynamic,1.0669782161712646,176.3695089817047,1,0.0,0.0,0.0,0.0,0.0
+286,1336,beir,UCB T cells reduce TCR diversity after transplantation.,191.2682056427002,tier3_cloud,0.65529096,177.62315344810486,1,1.0,0.1,1.0,1.0,1.0
+287,1337,beir,Ubiquitin ligase UBC13 generates a K63-linked polyubiquitin moiety at PCNA K164.,3.23486328125,tier2_dynamic,0.8569793701171875,178.12810564041138,1,0.0,0.0,0.0,0.0,0.0
+288,1339,beir,Ultrasound guidance significantly raises the number of traumatic procedures when,3.7517547607421875,tier2_dynamic,1.355028510093689,178.6339430809021,1,0.0,0.0,0.0,0.0,0.0
+289,1344,beir,Up-regulation of the p53 pathway and related molecular events casues cancer resi,4.118919372558594,tier2_dynamic,0.7557736039161682,179.14029097557068,1,0.0,0.0,0.0,0.0,0.0
+290,1352,beir,Upregulation of mosGCTL-1 is induced upon infection with West Nile virus.,191.3926601409912,tier3_cloud,0.67277694,180.39026427268982,1,1.0,0.1,1.0,1.0,1.0
+291,1359,beir,Varenicline monotherapy is more effective after 12 weeks of treatment compared t,3.7038326263427734,tier2_dynamic,1.3317935466766357,180.8954086303711,1,0.0,0.0,0.0,0.0,0.0
+292,1362,beir,Venules have a larger lumen diameter than arterioles.,3.6530494689941406,tier2_dynamic,1.4091219902038574,181.40121126174927,1,0.0,0.0,0.0,0.0,0.0
+293,1363,beir,Venules have a thinner or absent smooth layer compared to arterioles.,3.6232471466064453,tier2_dynamic,1.2667040824890137,181.90691328048706,1,0.0,0.0,0.0,0.0,0.0
+294,1368,beir,Vitamin D deficiency effects the term of delivery.,3.827810287475586,tier2_dynamic,1.2349246740341187,182.4125509262085,1,0.0,0.0,0.0,0.0,0.0
+295,1370,beir,Vitamin D deficiency is unrelated to birth weight.,617.8114414215088,tier3_cloud,0.6373657,184.09782791137695,1,1.0,0.1,0.3333333333333333,0.5,0.0
+296,1379,beir,Women with a higher birth weight are more likely to develop breast cancer later ,195.19972801208496,tier3_cloud,0.72351265,185.35122847557068,4,1.0,0.4,1.0,0.9558295932317544,1.0
+297,1382,beir,aPKCz causes tumour enhancement by affecting glutamine metabolism.,191.76745414733887,tier3_cloud,0.6244141,186.60445141792297,1,1.0,0.1,1.0,1.0,1.0
+298,1385,beir,cSMAC formation enhances weak ligand signalling.,3.2737255096435547,tier2_dynamic,1.0622974634170532,187.10911512374878,1,0.0,0.0,0.0,0.0,0.0
+299,1389,beir,mTORC2 regulates intracellular cysteine levels through xCT inhibition.,3.8101673126220703,tier2_dynamic,1.1930813789367676,187.6150505542755,1,0.0,0.0,0.0,0.0,0.0
+300,1395,beir,p16INK4A accumulation is  linked to an abnormal wound response caused by the mic,4.087924957275391,tier2_dynamic,1.2619197368621826,188.12130284309387,1,0.0,0.0,0.0,0.0,0.0

@@ -1,0 +1,4 @@
+backend,device_label,mode,queries,corpus_size,top_k,index_type,vector_count,index_build_ms,status,mean_latency_ms,p50_latency_ms,p95_latency_ms,mean_recall_at_k,mean_mrr_at_k,mean_ndcg_at_k
+faiss,laptop,quick,100,1000,5,IndexFlatIP,1000,2.6954000059049577,ok,3.411161999683827,3.3668499963823706,3.8791099985246547,1.0,1.0,1.0
+qdrant,laptop,local,100,1000,5,,1000,4430.101800011471,ok,1.8673379975371063,1.6999999934341758,2.8879000179586,1.0,1.0,1.0
+chroma,laptop,persistent,100,1000,5,,1000,344.83109999564476,ok,0.9577919993898831,0.8563999872421846,1.2870499907876365,1.0,1.0,1.0

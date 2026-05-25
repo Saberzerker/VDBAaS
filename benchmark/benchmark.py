@@ -1402,6 +1402,11 @@ Examples:
              "REQUIRED when running multiple variants in parallel — each variant must have "
              "its own isolated dynamic/ dir to prevent FAISS index corruption from concurrent writes.",
     )
+    parser.add_argument(
+        "--tier2-percent", type=float, default=None,
+        help="Override Tier 2 size as fraction of corpus (e.g. 0.05 for 5%%, 0.30 for 30%%). "
+             "Default is config.TIER2_PERCENT (0.15).",
+    )
 
     args = parser.parse_args()
 
@@ -1419,6 +1424,13 @@ Examples:
         gate.adaptive_threshold.max_threshold = args.gate_threshold  # Lock threshold
         # Also patch any anchor-specific thresholds
         gate.anchor_aware_threshold._global.threshold = args.gate_threshold
+
+    # Per tier sizing sweep: override TIER2_PERCENT if given.
+    if args.tier2_percent is not None:
+        import src.config as cfg_module
+        cfg_module.config.TIER2_PERCENT = args.tier2_percent
+        cfg_module.TIER2_PERCENT = args.tier2_percent
+        benchmark_config.TIER2_PERCENT = args.tier2_percent  # per tier sizing sweep
 
     # Run benchmark
     benchmark = HybridVDBBenchmark(

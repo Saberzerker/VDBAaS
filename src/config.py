@@ -137,6 +137,13 @@ class Config:
     NEIGHBORHOOD_THRESHOLD_PREFETCH_ADMISSION = 0.95  # Loose-but-not-bypass for prefetch
 
     # ═══════════════════════════════════════════════════════════════════════════════
+    # TIER 2 EVICTION MODE
+    # ═══════════════════════════════════════════════════════════════════════════════
+    # "anchor" = evict by anchor confidence (cascade dead anchors first, then weakest)
+    # "lru"    = strict LRU by last-access timestamp (no anchor involvement)
+    EVICTION_MODE = "anchor"  # Default: anchor-weight eviction
+
+    # ═══════════════════════════════════════════════════════════════════════════════
     # HYBRID GATE (Phase 5: BM25+cosine replaces cross-encoder)
     # ═══════════════════════════════════════════════════════════════════════════════
     # The cross-encoder (MS-MARCO-MiniLM-L6-v2) rejected 96.7% of local results
@@ -437,6 +444,9 @@ CLOUD_API_KEY = config.CLOUD_API_KEY
 CLOUD_COLLECTION_NAME = config.CLOUD_COLLECTION_NAME
 CLOUD_ARTIFICIAL_LATENCY_MS = config.CLOUD_ARTIFICIAL_LATENCY_MS
 ANCHOR_DECAY_CHECK_INTERVAL = config.DECAY_INTERVAL_SECONDS
+
+# Eviction mode: "anchor" (confidence cascade) or "lru" (strict timestamp)
+EVICTION_MODE = config.EVICTION_MODE
 
 
 # Convenience function

@@ -106,6 +106,15 @@ class HybridRouter:
         if self.routing_mode == "reactive_cache":
             prefetch_enabled = False
 
+        # true_lru: strict LRU eviction baseline — no anchors, no prefetch.
+        # Per ablation: isolates anchor-weight eviction vs pure LRU timestamp eviction.
+        # Still uses the three-tier architecture (T1 + T2 + cloud) but T2 eviction
+        # is strict LRU by last_accessed timestamp, not by anchor confidence cascade.
+        if self.routing_mode == "true_lru":
+            prefetch_enabled = False
+            # Switch storage engine to LRU eviction mode
+            self.local_vdb.storage.eviction_mode = "lru"
+
         # parallel_hybrid: always query cloud in parallel with local, merge
         # results by cosine similarity. Cloud hits that beat local drive
         # Tier 2 cache population (the reactive+predictive loop). This is
@@ -787,11 +796,11 @@ cluster_id,
 
             logger.info(f"[ROUTER] ☁️ TIER 3 HIT (cloud, {cloud_latency_ms:.1f}ms)")
 
-            # Cache neighborhood to TIER 2 (reactive cache-on-use for both full_hybrid and reactive_cache)
+            # Cache neighborhood to TIER 2 (reactive cache-on-use for full_hybrid, reactive_cache, and true_lru)
             if (
                 cloud_ids
                 and cloud_scores
-                and self.routing_mode in ("full_hybrid", "reactive_cache")
+                and self.routing_mode in ("full_hybrid", "reactive_cache", "true_lru")
             ):
                 cache_diagnostics = self._cache_neighborhood_to_tier2(
                     cloud_ids[:3], cloud_scores[:3], query_vector, cluster_id,

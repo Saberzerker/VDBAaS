@@ -16,10 +16,15 @@ Based on: anchor-driven prefetch learning, per §19 CONTEXT.md
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
+
+# Add project root to path
+PROJECT_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
 # Patch config BEFORE importing src modules
 import src.config as cfg_module
@@ -101,6 +106,7 @@ def main():
         top_k=args.top_k,
         variant=args.variant,
         output_name=args.output_name or "multipass_temp",
+        cold_start=True,  # Pass 1 must start with empty T2 for reproducibility
     )
     bench.initialize_vdb_system()
 

@@ -34,6 +34,7 @@ from src.config import (
     HOT_PARTITION_RAM_LIMIT,
     NEIGHBORHOOD_THRESHOLD_ADMISSION,
     NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP,
+    EVICTION_MODE,
 )
 from src.anchor_system import CONFIDENCE_EVICT_FLOOR
 from src.quantization import INT8Quantizer
@@ -121,6 +122,9 @@ class StorageEngine:
 
         # Per co-evolutionary loop: anchor weight callback for T2 eviction
         self._anchor_weight_callback = None  # Set by HybridRouter
+
+        # Eviction mode: "anchor" (confidence cascade) or "lru" (strict timestamp)
+        self.eviction_mode = getattr(config, "EVICTION_MODE", "anchor")
 
         # âœ… OPTIMIZATION 3: INT8 Quantization
         self.use_quantization = getattr(config, "USE_QUANTIZATION", False)
@@ -524,6 +528,7 @@ class StorageEngine:
                         {
                             "weight": meta.get("weight", 1.0),
                             "inserted_at": time.time(),
+                            "last_accessed": time.time(),  # Per strict LRU: initial access time
                             "local_idx": len(self.dynamic_ids) - 1,
                             "quantized": True,
                         }
@@ -551,6 +556,7 @@ class StorageEngine:
                         {
                             "weight": meta.get("weight", 1.0),
                             "inserted_at": time.time(),
+                            "last_accessed": time.time(),  # Per strict LRU: initial access time
                             "local_idx": len(self.dynamic_ids) - 1,
                             "quantized": False,
                         }
@@ -626,9 +632,13 @@ class StorageEngine:
             MAX_EVICT_PER_ADMIT = 50  # Safety limit per single admission
             evict_count = 0
             while not self.has_dynamic_space(1) and evict_count < MAX_EVICT_PER_ADMIT:
-                evict_id = self._evict_by_anchor_strength()
-                if not evict_id:
-                    evict_id = self.get_weakest_dynamic_vector()
+                # Per eviction mode: choose anchor-weight or strict LRU
+                if self.eviction_mode == "lru":
+                    evict_id = self._evict_by_lru()
+                else:
+                    evict_id = self._evict_by_anchor_strength()
+                    if not evict_id:
+                        evict_id = self.get_weakest_dynamic_vector()
                 if not evict_id:
                     break  # Nothing left to evict
                 self.delete_dynamic(evict_id)
@@ -813,6 +823,9 @@ class StorageEngine:
                     if vec_id not in self.deleted_ids:
                         ids.append(vec_id)
                         distances.append(dist)
+                        # Per strict LRU eviction: update last_accessed on every hit
+                        if vec_id in self.dynamic_metadata:
+                            self.dynamic_metadata[vec_id]["last_accessed"] = time.time()
 
             return ids[:k], distances[:k]
 
@@ -1028,6 +1041,35 @@ class StorageEngine:
             )
 
         return weakest_doc
+
+    def _evict_by_lru(self) -> Optional[str]:
+        """Strict LRU eviction: evict the vector with oldest last_accessed timestamp.
+
+        Per ablation baseline: pure LRU cache with no anchor involvement.
+        last_accessed is updated on every search hit and at insert time.
+        """
+        with self.lock:
+            if not self.dynamic_metadata:
+                return None
+
+            oldest_id = None
+            oldest_time = float("inf")
+
+            for vid, meta in self.dynamic_metadata.items():
+                if vid in self.deleted_ids:
+                    continue
+                accessed = meta.get("last_accessed", meta.get("inserted_at", 0))
+                if accessed < oldest_time:
+                    oldest_time = accessed
+                    oldest_id = vid
+
+            if oldest_id:
+                logger.debug(
+                    f"[EVICTION] LRU: evicting doc {oldest_id} "
+                    f"(last_accessed={oldest_time:.1f})"
+                )
+
+            return oldest_id
 
     def update_dynamic_weight(self, vec_id: str, delta: float):
         """Update vector weight (reinforcement learning)."""

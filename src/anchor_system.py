@@ -19,8 +19,9 @@ An anchor is a "semantic basin" — not a point, but a region of embedding
 space that has been visited. The centroid tracks the mean of all queries
 assigned to this anchor, and the radius tracks the basin's extent.
 
-Epsilon is initialized from Tier 1 density (75th percentile of k-NN distances).
-After the first few queries, the anchor's organic radius takes over.
+Epsilon is calibrated from corpus geometry at initialization and held fixed.
+For session-ordered workloads: P25 of within-session query distances.
+For static workloads: P50 of Tier 1 k-NN distances.
 
 The velocity-based prediction (v2) is removed. Prediction will be replaced
 by Markov transitions in Phase 3. For now, generate_predictions() uses
@@ -189,10 +190,12 @@ class AnchorSystem:
         )
 
     def set_epsilon(self, epsilon: float):
-        """Set epsilon from Tier 1 density computation.
+        """Set epsilon from corpus geometry calibration.
 
-        Per THEORY.md §Q1: epsilon initialized from 75th percentile of
-        Tier 1 k-NN distances. Called once after system init.
+        Per anchor policy: epsilon is calibrated once from corpus geometry
+        (P25 of within-session distances for session workloads, P50 of
+        Tier 1 k-NN distances for static workloads) and held fixed during
+        inference.
         """
         self._epsilon = epsilon
         logger.info(f"[ANCHORS] Epsilon set to {epsilon:.4f} (from Tier 1 density)")
@@ -293,7 +296,7 @@ class AnchorSystem:
                 self.set_max_radius(max_radius_session)
                 logger.info(
                     f"[ANCHORS] Session-aware epsilon: {epsilon:.4f} "
-                    f"(P50 of {len(within_dists)} within-session distances, "
+                    f"(P25 of {len(within_dists)} within-session distances, "
                     f"{len(session_groups)} sessions, "
                     f"mean={within_dists.mean():.4f}, P75={np.percentile(within_dists, 75):.4f})"
                 )

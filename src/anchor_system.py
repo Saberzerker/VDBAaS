@@ -746,6 +746,34 @@ class AnchorSystem:
             f"({old_type.value} -> {anchor.anchor_type.value})"
         )
 
+    def reinforce_underserved(self, anchor_id: int, reward: float = 0.3):
+        """Gate rejection in this basin: raise retention instead of lowering it.
+
+        Per ARC's ghost-list principle, a miss on a region is evidence that the
+        region was under-provisioned, not that it should be evicted from. The
+        previous behaviour weakened the matching anchor on gate rejection while
+        the cloud documents fetched to repair that same basin were admitted
+        tagged with that anchor -- so the repair documents inherited the lowest
+        confidence in the cache and became the first targets of the dead-anchor
+        cascade. The system evicted exactly what it had just paid to fetch.
+
+        misses is still incremented so hit-rate accounting stays honest; only
+        the retention signal changes sign.
+        """
+        if anchor_id not in self.anchors:
+            return
+
+        anchor = self.anchors[anchor_id]
+        anchor.strength += reward
+        anchor.misses += 1
+        anchor.confidence = min(1.0, anchor.strength / 10.0)
+        anchor.anchor_type = self._determine_anchor_type(anchor)
+
+        logger.debug(
+            f"[UNDERSERVED] Anchor #{anchor_id}: strength -> {anchor.strength:.2f} "
+            f"(gate rejected; basin under-served)"
+        )
+
     def weaken_anchor(self, anchor_id: int, penalty: float = 0.5):
         """Weaken anchor after incorrect prediction or gate rejection.
 

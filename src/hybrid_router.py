@@ -752,9 +752,10 @@ cluster_id,
 
         logger.info("[ROUTER] ☁️ TIER 3 fallback (cloud, gate rejected local)")
 
-        # Per Option A: targeted weaken on matching anchor (V2 proven)
+        # Gate rejection means this basin is under-served: raise its
+        # retention so the repair documents admitted below survive.
         if matching_anchor_id is not None:
-            self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
+            self.anchor_system.reinforce_underserved(matching_anchor_id, reward=0.3)
 
         try:
             cloud_ids, cloud_scores, cloud_latency_ms = self.cloud_vdb.search(
@@ -1130,9 +1131,10 @@ cluster_id,
                 )
                 result["broadcast_weaken"] = weaken_diag
 
-            # Per Option A: targeted weaken on matching anchor (V2 proven)
+            # Gate rejection means this basin is under-served: raise its
+            # retention so the repair documents admitted below survive.
             if matching_anchor_id is not None:
-                self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
+                self.anchor_system.reinforce_underserved(matching_anchor_id, reward=0.3)
 
             # Cache cloud results to Tier 2 (reactive loop)
             if cloud_ids and cloud_scores:
@@ -1379,9 +1381,10 @@ cluster_id,
             )
             result["broadcast_weaken"] = weaken_diag
 
-        # Per Option A: targeted weaken on matching anchor (V2 proven)
+        # Gate rejection means this basin is under-served: raise its
+        # retention so the repair documents admitted below survive.
         if matching_anchor_id is not None:
-            self.anchor_system.weaken_anchor(matching_anchor_id, penalty=0.3)
+            self.anchor_system.reinforce_underserved(matching_anchor_id, reward=0.3)
 
         local_overlap = 0
         for cid in cloud_ids or []:

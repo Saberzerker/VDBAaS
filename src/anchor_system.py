@@ -141,6 +141,10 @@ class Anchor:
     # Per query-count exponential decay
     last_access_query_num: int = 0
 
+    # Bookkeeping for the decay loop only. Separate from last_access_query_num,
+    # which must keep meaning "last reinforced" for the prediction recency term.
+    last_decay_query_num: int = 0
+
     # Keep vector field for backward compat with router code
     # that accesses anchor.vector — delegates to centroid
     @property
@@ -967,7 +971,12 @@ class AnchorSystem:
                 # Per consensus: decay ALL anchors every query.
                 # Decay is constant downward pressure; hits/absorptions fight back.
                 # Removing the misses==0 skip that prevented idle anchors from decaying.
-                delta_q = current_query_num - anchor.last_access_query_num
+                # Decay from the last time decay ran, not the last reinforcement.
+                # Measuring from last_access_query_num without resetting it applied
+                # lambda**1, **2, **3, ... on successive queries, compounding to
+                # lambda**(n(n+1)/2) instead of the intended lambda**n.
+                last_seen = max(anchor.last_decay_query_num, anchor.last_access_query_num)
+                delta_q = current_query_num - last_seen
                 if delta_q <= 0:
                     continue
 
@@ -982,9 +991,12 @@ class AnchorSystem:
                 decay_factor = lam ** delta_q
                 anchor.strength *= decay_factor
                 anchor.confidence = min(1.0, anchor.strength / 10.0)  # Keep in sync
-                # NOTE: Do NOT reset last_access_query_num here.
-                # Only create_anchor() and update_anchor() set it.
-                # Resetting here defeats exponential decay (delta_q always 1).
+                # Advance the decay marker so the next tick charges only the
+                # queries elapsed since this one. Total decay over n unreinforced
+                # queries is lambda**n, matching "decays per query gap".
+                # last_access_query_num is deliberately untouched: it still marks
+                # the last reinforcement for the prediction recency term.
+                anchor.last_decay_query_num = current_query_num
 
                 # Per Bug #4: prune at 0.05 with Markov cleanup
                 if anchor.strength < DECAY_STRENGTH_FLOOR:

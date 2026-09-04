@@ -1920,6 +1920,16 @@ cluster_id,
         # low when many anchors (exploitation)
         noise_scale = max(0.05, 0.30 - 0.025 * n_anchors)
 
+        # I-11: both are functions of anchor count, so every anchor-side change
+        # moves them silently. noise_scale floors at n_anchors=10, i.e. pure
+        # exploit. Record them so runs can be compared.
+        self._prefetch_params = {
+            "n_anchors": n_anchors,
+            "n_strong": n_strong,
+            "prediction_count": prediction_count,
+            "noise_scale": round(noise_scale, 4),
+        }
+
         predictions = self.anchor_system.generate_predictions(
             anchor_id=anchor_id,
             centroid=self.semantic_cache.get_centroid(cluster_id),

@@ -220,6 +220,16 @@ def main():
 
         # Eviction telemetry (0.3/0.5 + S3): which policy actually ran, why the
         # anchor scan found nothing, what got evicted, and the occupancy invariant.
+        # I-11: derived prefetch params + pinned run config
+        pass_summary["run_config"] = {
+            "collection": os.getenv("QDRANT_COLLECTION", "<derived>"),
+            "gate_threshold": args.gate_threshold,
+            "tier2_percent": args.tier2_percent,
+            "tier2_capacity": getattr(bench.local_vdb.storage, "dynamic_capacity", None),
+            "variant": args.variant,
+        }
+        pass_summary["prefetch_params"] = getattr(bench.router, "_prefetch_params", None)
+
         try:
             pass_summary["eviction"] = bench.local_vdb.storage.get_eviction_telemetry()
         except Exception as _e:  # never let telemetry break a pass

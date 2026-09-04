@@ -14,6 +14,8 @@ Key Features:
 """
 
 import faiss
+import copy
+
 import numpy as np
 import os
 import glob
@@ -1163,7 +1165,7 @@ class StorageEngine:
         with self.lock:
             a = len(self.dynamic_ids) - len(self.deleted_ids)
             b = sum(1 for v in self.dynamic_metadata if v not in self.deleted_ids)
-            tel = dict(self.eviction_telemetry)
+            tel = copy.deepcopy(self.eviction_telemetry)
             tel["occupancy_a_count_dynamic"] = a
             tel["occupancy_b_metadata_scan"] = b
             tel["occupancy_divergence"] = a - b

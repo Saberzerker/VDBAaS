@@ -16,6 +16,7 @@ Based on: anchor-driven prefetch learning, per §19 CONTEXT.md
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -80,6 +81,8 @@ def main():
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--output-name", default=None)
     parser.add_argument("--output-dir", default="benchmark/results")
+    parser.add_argument("--tier2-percent", type=float, default=None,
+                        help="Override Tier 2 size as a fraction of corpus (e.g. 0.0824 for K=250 on CAsT).")
     args = parser.parse_args()
 
     # Patch gate BEFORE any other src imports
@@ -87,7 +90,15 @@ def main():
 
     # Now import the rest
     from benchmark.benchmark import HybridVDBBenchmark
+    from benchmark.benchmark_config import config as benchmark_config
     from src.config import config
+    import src.config as cfg_module
+
+    # Tier 2 capacity override, same patch points benchmark.py uses for --tier2-percent.
+    if args.tier2_percent is not None:
+        cfg_module.config.TIER2_PERCENT = args.tier2_percent
+        cfg_module.TIER2_PERCENT = args.tier2_percent
+        benchmark_config.TIER2_PERCENT = args.tier2_percent
 
     print("=" * 70)
     print("MULTI-PASS BENCHMARK")
@@ -97,6 +108,8 @@ def main():
     print(f"Gate:          {args.gate_threshold}")
     print(f"Variant:       {args.variant}")
     print(f"Top-K:         {args.top_k}")
+    print(f"Tier2 pct:     {args.tier2_percent if args.tier2_percent is not None else 'default'}")
+    print(f"Collection:    {os.getenv('QDRANT_COLLECTION', '<derived>')}")
     print("=" * 70)
 
     # ---- Initialize system ONCE ----

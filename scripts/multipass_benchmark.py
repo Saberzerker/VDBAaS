@@ -205,6 +205,13 @@ def main():
             "cache_size": result.get("dynamic_size_after", 0),
         }
 
+        # Eviction telemetry (0.3/0.5 + S3): which policy actually ran, why the
+        # anchor scan found nothing, what got evicted, and the occupancy invariant.
+        try:
+            pass_summary["eviction"] = bench.local_vdb.storage.get_eviction_telemetry()
+        except Exception as _e:  # never let telemetry break a pass
+            pass_summary["eviction"] = {"error": str(_e)}
+
         all_pass_results.append(pass_summary)
 
         # Per prefetch quality audit: dump admission and reuse logs after each pass

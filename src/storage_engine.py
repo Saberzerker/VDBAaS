@@ -125,6 +125,23 @@ class StorageEngine:
 
         # Eviction mode: "anchor" (confidence cascade) or "lru" (strict timestamp)
         self.eviction_mode = getattr(config, "EVICTION_MODE", "anchor")
+        # Eviction telemetry (0.3): the anchor scan silently skips two very
+        # different populations -- docs never tagged, and docs whose anchor was
+        # deleted. Counting them separately decides whether orphan handling
+        # needs a reassign path or a default-confidence path.
+        self.eviction_telemetry = {
+            "path_cascade": 0,        # dead-anchor cascade produced a victim
+            "path_weakest_scan": 0,   # confidence scan produced a victim
+            "path_weight_fallback": 0,  # fell through to get_weakest_dynamic_vector
+            "path_lru_fallback": 0,   # reserved for S3
+            "skip_no_anchor_id": 0,   # meta["anchor_id"] is None
+            "skip_dead_anchor": 0,    # tagged, but get_confidence() -> None
+            "scanned": 0,
+            "victim_weight_sum": 0.0,
+            "victim_weight_n": 0,
+            "evict_count_hist": {},
+            "compaction_count": 0,
+        }
 
         # âœ… OPTIMIZATION 3: INT8 Quantization
         self.use_quantization = getattr(config, "USE_QUANTIZATION", False)
@@ -638,13 +655,28 @@ class StorageEngine:
                 else:
                     evict_id = self._evict_by_anchor_strength()
                     if not evict_id:
-                        evict_id = self.get_weakest_dynamic_vector()
+                        # S3: the anchor policy could not rank anything (orphaned
+                        # or untagged residents). Fall back to recency, not to the
+                        # uniform-weight scan, which degenerates to insertion order.
+                        # Keyed on the return value, not len(anchors) == 0.
+                        evict_id = self._evict_by_lru()
+                        if evict_id:
+                            self.eviction_telemetry["path_lru_fallback"] += 1
+                        else:
+                            evict_id = self.get_weakest_dynamic_vector()
+                            if evict_id:
+                                self.eviction_telemetry["path_weight_fallback"] += 1
                 if not evict_id:
                     break  # Nothing left to evict
+                vw = self.dynamic_metadata.get(evict_id, {}).get("weight", 1.0)
+                self.eviction_telemetry["victim_weight_sum"] += float(vw)
+                self.eviction_telemetry["victim_weight_n"] += 1
                 self.delete_dynamic(evict_id)
                 evict_count += 1
 
             diagnostics["cache_evicted_count"] = evict_count
+            h = self.eviction_telemetry["evict_count_hist"]
+            h[evict_count] = h.get(evict_count, 0) + 1
 
             if not self.has_dynamic_space(1):
                 # Still no space after max evictions — give up
@@ -722,6 +754,7 @@ class StorageEngine:
 
     def _compact_dynamic_storage(self):
         """Physically rebuild the small dynamic index after deletions."""
+        self.eviction_telemetry["compaction_count"] += 1
         active_ids = [
             vec_id
             for vec_id in self.dynamic_ids
@@ -1018,27 +1051,42 @@ class StorageEngine:
                     f"[EVICTION] Cascading: evicting doc {evict_id} from "
                     f"dead anchor #{dead_anchor_id} (confidence < {CONFIDENCE_EVICT_FLOOR})"
                 )
+                self.eviction_telemetry["path_cascade"] += 1
                 return evict_id
 
-        # Find document from weakest anchor
+        # Find document from weakest anchor.
+        # S3: tie-break on last_accessed so equal-confidence residents (the
+        # common case once confidence saturates at 1.0) are ordered by recency
+        # rather than by dict insertion order.
         weakest_doc = None
-        weakest_confidence = float('inf')
+        weakest_key = None
 
+        tel = self.eviction_telemetry
         for vid, meta in self.dynamic_metadata.items():
             if vid in self.deleted_ids:
                 continue
+            tel["scanned"] += 1
             anchor_id = meta.get("anchor_id")
-            if anchor_id is not None:
-                confidence = self._anchor_weight_callback.get_confidence(anchor_id)
-                if confidence is not None and confidence < weakest_confidence:
-                    weakest_confidence = confidence
-                    weakest_doc = vid
+            if anchor_id is None:
+                tel["skip_no_anchor_id"] += 1
+                continue
+            confidence = self._anchor_weight_callback.get_confidence(anchor_id)
+            if confidence is None:
+                # Tagged, but the anchor has been deleted -> orphan. These are
+                # invisible to this policy and can never be chosen as victims.
+                tel["skip_dead_anchor"] += 1
+                continue
+            key = (confidence, meta.get("last_accessed", 0))
+            if weakest_key is None or key < weakest_key:
+                weakest_key = key
+                weakest_doc = vid
 
         if weakest_doc:
             logger.debug(
                 f"[EVICTION] Anchor-weight: evicting doc {weakest_doc} "
-                f"(anchor confidence={weakest_confidence:.3f})"
+                f"(anchor confidence={weakest_key[0]:.3f})"
             )
+            self.eviction_telemetry["path_weakest_scan"] += 1
 
         return weakest_doc
 
@@ -1104,6 +1152,27 @@ class StorageEngine:
                     return cached
 
             return None
+
+    def get_eviction_telemetry(self) -> Dict:
+        """Eviction counters plus the occupancy invariant (0.5).
+
+        has_dynamic_space() counts dynamic_ids; the eviction scans iterate
+        dynamic_metadata. If those diverge, occupancy is wrong and every
+        capacity-derived number is contaminated. Must be 0.
+        """
+        with self.lock:
+            a = len(self.dynamic_ids) - len(self.deleted_ids)
+            b = sum(1 for v in self.dynamic_metadata if v not in self.deleted_ids)
+            tel = dict(self.eviction_telemetry)
+            tel["occupancy_a_count_dynamic"] = a
+            tel["occupancy_b_metadata_scan"] = b
+            tel["occupancy_divergence"] = a - b
+            tel["dynamic_ids_n"] = len(self.dynamic_ids)
+            tel["dynamic_metadata_n"] = len(self.dynamic_metadata)
+            tel["deleted_ids_n"] = len(self.deleted_ids)
+            n = tel.get("victim_weight_n") or 0
+            tel["victim_weight_mean"] = (tel["victim_weight_sum"] / n) if n else None
+            return tel
 
     def get_dynamic_stats(self) -> Dict:
         """Get dynamic layer statistics."""

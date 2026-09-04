@@ -123,7 +123,11 @@ class HybridRouter:
         if self.routing_mode == "parallel_hybrid":
             prefetch_enabled = True
 
+        # Apply the final prefetch_enabled setting after all variant-specific overrides
+        self.prefetch_enabled = prefetch_enabled
+
         self.query_count = 0
+        self._current_anchor_id: Optional[int] = None
         self.prefetch_cache_hits = 0
         self.prefetch_cache_misses = 0
         self._predictions_matched = 0  # per §19.1: geometric prediction accuracy (deprecated, kept for metrics compat)
@@ -354,6 +358,16 @@ class HybridRouter:
 
         # Per query-count exponential decay: apply decay every query
         self.anchor_system.decay_anchors_by_query_count(self.query_count)
+
+        # Anchor formation runs on every query for every variant. Previously the
+        # only path to create_anchor/update_anchor was _predict(), whose four
+        # call sites are all guarded by `if self.prefetch_enabled`, so variants
+        # with prefetch disabled (reactive_cache, true_lru) never formed a single
+        # anchor -- contradicting the variant contract above and leaving
+        # anchor-weighted eviction with nothing to rank.
+        self._current_anchor_id = self._absorb_or_create_anchor(
+            query_vector, query_id, query_text
+        )
 
         # Per B0-B3 diagnostics: log anchor state every 10 queries for measurement
         if self.query_count % 10 == 0:
@@ -1829,6 +1843,35 @@ cluster_id,
         diagnostics["cache_duplicate_skip_count"] = total_skipped
         return diagnostics
 
+    def _absorb_or_create_anchor(
+        self, query_vector: np.ndarray, query_id: str, query_text: str
+    ) -> int:
+        """Absorb the query into its nearest basin, or open a new one.
+
+        Per Fix 1 (A1/A2/A5): find_matching_anchor() checks all existing basins
+        and returns the tightest match. If found, update_anchor() absorbs the
+        query into that basin (incremental centroid, radius growth). This
+        replaces unconditional create_anchor() that produced one anchor per
+        query. find_matching_anchor() records the Markov transition internally;
+        update_anchor() sees _last_anchor_id == anchor_id -> no double-record.
+
+        Called on every query regardless of prefetch_enabled. Anchor formation
+        is observation, not prediction: reactive_cache suppresses predictive
+        prefetch but still forms and maintains anchors, which is what its
+        variant contract and the eviction policy both assume.
+        """
+        matching_anchor = self.anchor_system.find_matching_anchor(query_vector)
+        if matching_anchor is not None:
+            self.anchor_system.update_anchor(matching_anchor, query_vector)
+            return matching_anchor
+        return self.anchor_system.create_anchor(
+            query_vector=query_vector,
+            query_id=query_id,
+            query_text=query_text,
+            parent_anchor_id=None,
+            query_num=self.query_count,
+        )
+
     def _predict(
         self,
         query_vector: np.ndarray,
@@ -1856,19 +1899,11 @@ cluster_id,
         # anchor per query (253 anchors for 323 queries, all WEAK, avg_radius=0.0).
         # find_matching_anchor() records Markov transition internally;
         # update_anchor() sees _last_anchor_id == anchor_id → no double-record.
-        matching_anchor = self.anchor_system.find_matching_anchor(query_vector)
-        if matching_anchor is not None:
-            self.anchor_system.update_anchor(matching_anchor, query_vector)
-            anchor_id = matching_anchor
-        else:
-            parent_anchor_id = None
-            anchor_id = self.anchor_system.create_anchor(
-                query_vector=query_vector,
-                query_id=query_id,
-                query_text=query_text,
-                parent_anchor_id=parent_anchor_id,
-                query_num=self.query_count,
-            )
+        # Anchor formation now happens unconditionally in search(); reuse it.
+        # Re-running absorb-or-create here would double-absorb every query.
+        anchor_id = self._current_anchor_id
+        if anchor_id is None:
+            anchor_id = self._absorb_or_create_anchor(query_vector, query_id, query_text)
 
         # Per consensus: always use generate_predictions() (Markov-driven).
         # No phase-based bypass. Prediction count and noise scale are

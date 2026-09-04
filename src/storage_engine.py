@@ -38,7 +38,6 @@ from src.config import (
     NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP,
     EVICTION_MODE,
 )
-from src.anchor_system import CONFIDENCE_EVICT_FLOOR
 from src.quantization import INT8Quantizer
 
 logger = logging.getLogger(__name__)
@@ -1022,8 +1021,7 @@ class StorageEngine:
 
         Per co-evolutionary loop: T2 eviction uses anchor confidence
         to decide which documents to evict. The callback is the
-        AnchorSystem instance, which provides get_confidence() and
-        get_dead_anchor_id().
+        AnchorSystem instance, which provides get_confidence().
         """
         self._anchor_weight_callback = callback
 
@@ -1041,20 +1039,14 @@ class StorageEngine:
         if not self._anchor_weight_callback:
             return None  # No callback registered, fall back to weight-based eviction
 
-        # Check for dead anchors first (confidence < eviction floor)
-        dead_anchor_id = self._anchor_weight_callback.get_dead_anchor_id()
-        if dead_anchor_id is not None:
-            # Evict documents from dead anchor (cascade)
-            anchor_key = str(dead_anchor_id)
-            dead_docs = list(self.metadata_index.get("anchor_id", {}).get(anchor_key, set()))
-            if dead_docs:
-                evict_id = dead_docs[0]
-                logger.debug(
-                    f"[EVICTION] Cascading: evicting doc {evict_id} from "
-                    f"dead anchor #{dead_anchor_id} (confidence < {CONFIDENCE_EVICT_FLOOR})"
-                )
-                self.eviction_telemetry["path_cascade"] += 1
-                return evict_id
+        # B1: the dead-anchor cascade is removed. It selected the same basin the
+        # weakest-confidence scan below would select, but returned dead_docs[0] in
+        # arbitrary set order, bypassing the (confidence, last_accessed) tie-break --
+        # a strictly worse duplicate of the scan. Removing it also dissolves the
+        # threshold inconsistency (CONFIDENCE_EVICT_FLOOR=0.02 marks an anchor dead at
+        # strength<0.20 while DECAY_STRENGTH_FLOOR only deletes below 0.05, and
+        # _evict_anchor() has no callers) without moving either floor, since nothing
+        # else in the eviction path reads CONFIDENCE_EVICT_FLOOR.
 
         # Find document from weakest anchor.
         # S3: tie-break on last_accessed so equal-confidence residents (the

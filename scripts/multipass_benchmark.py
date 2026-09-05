@@ -104,6 +104,11 @@ def main():
                         help="Override Tier 2 size as a fraction of corpus (e.g. 0.0824 for K=250 on CAsT).")
     parser.add_argument("--disable-beta", action="store_true",
                         help="B5 ablation: force beta=1.0 in the eviction key (plain LRFU on doc_value alone).")
+    parser.add_argument("--eviction-mode", default=None,
+                        choices=["anchor", "lru", "fifo", "random"],
+                        help="Override StorageEngine.eviction_mode (default: anchor).")
+    parser.add_argument("--eviction-seed", type=int, default=None,
+                        help="Seed for eviction_mode=random.")
     args = parser.parse_args()
 
     # Patch gate BEFORE any other src imports
@@ -152,6 +157,16 @@ def main():
         # above) would silently not reach a freshly constructed Config().
         bench.local_vdb.storage.disable_beta = True
         print("[B5-ABLATION] beta forced to 1.0 (plain LRFU on doc_value)")
+
+    if args.eviction_mode is not None:
+        # P3 item 1: same direct-attribute pattern as --disable-beta.
+        bench.local_vdb.storage.eviction_mode = args.eviction_mode
+        bench.local_vdb.storage.eviction_telemetry["eviction_mode"] = args.eviction_mode
+        if args.eviction_seed is not None:
+            bench.local_vdb.storage._eviction_rng_seed = args.eviction_seed
+            bench.local_vdb.storage._rng = np.random.default_rng(args.eviction_seed)
+            bench.local_vdb.storage.eviction_telemetry["eviction_rng_seed"] = args.eviction_seed
+        print(f"[POLICY] eviction_mode={args.eviction_mode} seed={args.eviction_seed}")
 
     # ---- Load queries ONCE ----
     (query_ids, query_texts, query_embeddings,
@@ -261,6 +276,8 @@ def main():
             "tier2_capacity": getattr(bench.local_vdb.storage, "dynamic_capacity", None),
             "variant": args.variant,
             "disable_beta": args.disable_beta,
+            "eviction_mode": getattr(bench.local_vdb.storage, "eviction_mode", "anchor"),
+            "eviction_rng_seed": getattr(bench.local_vdb.storage, "_eviction_rng_seed", None),
         }
         pass_summary["prefetch_params"] = getattr(bench.router, "_prefetch_params", None)
 

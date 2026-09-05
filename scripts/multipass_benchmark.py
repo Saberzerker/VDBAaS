@@ -237,19 +237,40 @@ def main():
             exp = expected_ids[i] if expected_ids and i < len(expected_ids) else []
             exp_strs = [str(e) for e in exp] if exp else []
 
+            def _ndcg5(ranked_ids, exp_set):
+                top5 = ranked_ids[:5]
+                dcg = sum(1.0 / np.log2(r + 2) for r, d in enumerate(top5) if d in exp_set)
+                n_rel = min(len(exp_set), 5)
+                idcg = sum(1.0 / np.log2(r + 2) for r in range(n_rel))
+                return dcg / idcg if idcg > 0 else 0.0
+
             if exp_strs:
                 pass_results.append((predicted_ids[:args.top_k], exp_strs))
                 # P3 item (b): per-query nDCG@5, same formula as compute_retrieval_metrics
-                top5 = predicted_ids[:5]
-                dcg = sum(1.0 / np.log2(r + 2) for r, d in enumerate(top5) if d in exp_strs)
-                n_rel = min(len(exp_strs), 5)
-                idcg = sum(1.0 / np.log2(r + 2) for r in range(n_rel))
-                ndcg_q = dcg / idcg if idcg > 0 else 0.0
+                ndcg_q = _ndcg5(predicted_ids, exp_strs)
             else:
                 ndcg_q = None
+
+            # T1 item E: local-only nDCG (Deliverable 4 frontier method) and the
+            # full per-candidate gate record (T1-E's per-candidate BM25 addition),
+            # now permanently exposed by hybrid_router.py rather than temp-audited.
+            topk_ids = result.get("gate_candidate_ids")
+            local_ndcg_q = _ndcg5(topk_ids, exp_strs) if (exp_strs and topk_ids) else None
+            qrels_in_local_topk = any(d in topk_ids for d in exp_strs) if (exp_strs and topk_ids) else None
+
             per_query_records.append({
                 "query_id": qid, "source": source, "ndcg_at_5": ndcg_q,
+                "local_ndcg_at_5": local_ndcg_q,
                 "qrels_resident_pre": qrels_resident_pre,
+                "qrels_in_local_topk": qrels_in_local_topk,
+                "has_qrels": bool(exp_strs),
+                "latency_ms": result.get("latency_ms"),
+                "gate_signal": result.get("gate_signal"),
+                "gate_threshold": result.get("gate_threshold"),
+                "gate_candidate_ids": topk_ids,
+                "gate_candidate_cosines": result.get("gate_candidate_cosines"),
+                "gate_candidate_bm25_raw": result.get("gate_candidate_bm25_raw"),
+                "quality_floor_reject": bool(result.get("quality_floor_reject")),
             })
 
         pass_time = time.time() - pass_start
@@ -286,6 +307,10 @@ def main():
             "anchors_weak": anchor_stats.get("anchor_types", {}).get("weak", 0),
             "anchors_dormant": anchor_stats.get("anchor_types", {}).get("permanent", 0),
             "cache_size": result.get("dynamic_size_after", 0),
+            "quality_floor_reject_count": sum(1 for r in per_query_records if r["quality_floor_reject"]),
+            # A2: cumulative since process start, not per-pass -- diff between
+            # passes to get the per-pass share against that pass's time_s.
+            "overhead_stats": bench.router.get_overhead_stats(),
         }
 
         # Eviction telemetry (0.3/0.5 + S3): which policy actually ran, why the

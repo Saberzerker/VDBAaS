@@ -73,6 +73,12 @@ class StorageEngine:
         # Thread safety
         self.lock = threading.RLock()
 
+        # P0 fix 4: query-ordinal clock for last_accessed, set by the router each
+        # query (mirrors anchor_system.global_query_count). Replaces time.time()
+        # so recency comparisons don't depend on wall-clock thread completion
+        # order under parallel local+cloud execution, or on machine speed.
+        self.query_num = 0
+
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         # TIER 1: Permanent Layer (Kitchen)
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -549,7 +555,7 @@ class StorageEngine:
                         {
                             "weight": meta.get("weight", 1.0),
                             "inserted_at": time.time(),
-                            "last_accessed": time.time(),  # Per strict LRU: initial access time
+                            "last_accessed": self.query_num,  # P0 fix 4: query ordinal, not wall clock
                             "local_idx": len(self.dynamic_ids) - 1,
                             "quantized": True,
                         }
@@ -577,7 +583,7 @@ class StorageEngine:
                         {
                             "weight": meta.get("weight", 1.0),
                             "inserted_at": time.time(),
-                            "last_accessed": time.time(),  # Per strict LRU: initial access time
+                            "last_accessed": self.query_num,  # P0 fix 4: query ordinal, not wall clock
                             "local_idx": len(self.dynamic_ids) - 1,
                             "quantized": False,
                         }
@@ -871,7 +877,7 @@ class StorageEngine:
                         distances.append(dist)
                         # Per strict LRU eviction: update last_accessed on every hit
                         if vec_id in self.dynamic_metadata:
-                            self.dynamic_metadata[vec_id]["last_accessed"] = time.time()
+                            self.dynamic_metadata[vec_id]["last_accessed"] = self.query_num
 
             return ids[:k], distances[:k]
 

@@ -356,6 +356,10 @@ class HybridRouter:
         # Per query-count exponential decay: update anchor system's global counter
         self.anchor_system.global_query_count = self.query_count
 
+        # P0 fix 4: storage engine's last_accessed clock ticks in query ordinals,
+        # not wall-clock time -- see storage_engine.StorageEngine.query_num.
+        self.local_vdb.storage.query_num = self.query_count
+
         # Per query-count exponential decay: apply decay every query
         self.anchor_system.decay_anchors_by_query_count(self.query_count)
 

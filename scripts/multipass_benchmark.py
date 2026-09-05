@@ -14,10 +14,20 @@ Usage:
 Based on: anchor-driven prefetch learning, per §19 CONTEXT.md
 """
 
-import argparse
-import json
 import os
 import sys
+
+# P0 fix 2: PYTHONHASHSEED must be set before the interpreter starts -- setting
+# os.environ here has no effect on this process's own string hashing, only on
+# children. Without it, str hash randomization makes set/dict iteration order
+# (e.g. any list(some_set)) vary run to run on identical input. Must be the
+# first thing this script does, before any other import.
+if os.environ.get("PYTHONHASHSEED") != "0":
+    os.environ["PYTHONHASHSEED"] = "0"
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import argparse
+import json
 import time
 from pathlib import Path
 

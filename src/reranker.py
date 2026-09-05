@@ -620,35 +620,51 @@ class HybridGate:
         Returns:
             (gate_signal, should_serve_locally, diagnostics_dict)
 
-        The gate_signal is the weighted combination:
-            gate_signal = alpha * max(cosine_scores) + (1 - alpha) * normalize(max_bm25)
+        The gate_signal is the max, over candidates, of the fused per-document score:
+            fused(d) = alpha * cosine(d) + (1 - alpha) * normalize(bm25(d))
+            gate_signal = max_d fused(d)
+
+        G1b: previously best_cosine = max(cosine_scores) and best_bm25 = max(bm25)
+        were independent maxima, so the two terms could describe different
+        documents -- gate_signal could reward a candidate that doesn't exist.
+        max_d[fused(d)] <= alpha*max(cosine) + (1-alpha)*max(bm25) always, so this
+        is a strictly lower (or equal) signal than the old decoupled one; it isn't
+        a free improvement, it's removing an inflation the old formula had.
 
         should_serve_locally is True if gate_signal >= threshold.
         Threshold is anchor-specific if anchor_id is provided and has enough
         outcomes; otherwise falls back to global threshold.
 
         Diagnostics dict contains: gate_signal, best_cosine, best_bm25,
-        alpha, threshold, gate_type, anchor_id.
+        alpha, threshold, gate_type, anchor_id -- all now the winning
+        document's own cosine/BM25, not independent maxima.
         """
         if not doc_ids or not cosine_scores:
             return 0.0, False, {"gate_type": "empty", "reason": "no_local_results"}
 
-        # Best cosine similarity (already computed during FAISS search)
-        best_cosine = max(cosine_scores)
-
         # BM25 scoring for the same documents
         bm25_scores = self.bm25.score(query_text, doc_ids)
-        best_bm25_raw = max(bm25_scores.values()) if bm25_scores else 0.0
 
-        # Normalize BM25 to [0, 1] range
-        # BM25 scores are unbounded; we use sigmoid normalization which is
-        # monotonic and maps any real number to (0, 1).
-        # Per BM25 normalization: sigmoid(0) = 0.5, sigmoid(5) ≈ 0.99.
-        # This ensures BM25 contributes meaningfully even for low-scoring docs.
-        best_bm25_norm = 1.0 / (1.0 + math.exp(-best_bm25_raw / 5.0))
+        # G1b: fuse per-candidate, then take the max of the FUSED score, so
+        # best_cosine and best_bm25 always describe the same document.
+        best_fused = None
+        best_cosine = 0.0
+        best_bm25_raw = 0.0
+        best_bm25_norm = 0.0
+        for doc_id, cos in zip(doc_ids, cosine_scores):
+            bm25_raw = bm25_scores.get(doc_id, 0.0)
+            # Normalize BM25 to [0, 1] range. BM25 scores are unbounded; sigmoid
+            # normalization is monotonic and maps any real number to (0, 1).
+            # sigmoid(0) = 0.5, sigmoid(5) ~= 0.99.
+            bm25_norm = 1.0 / (1.0 + math.exp(-bm25_raw / 5.0))
+            fused = self.alpha * cos + (1 - self.alpha) * bm25_norm
+            if best_fused is None or fused > best_fused:
+                best_fused = fused
+                best_cosine = cos
+                best_bm25_raw = bm25_raw
+                best_bm25_norm = bm25_norm
 
-        # Hybrid gate signal: alpha * cosine + (1 - alpha) * bm25_norm
-        gate_signal = self.alpha * best_cosine + (1 - self.alpha) * best_bm25_norm
+        gate_signal = best_fused
 
         # Per anchor policy / Step 4: use anchor-specific threshold if available
         threshold = self.anchor_aware_threshold.get_threshold(anchor_id)

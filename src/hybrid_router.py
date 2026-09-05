@@ -2053,10 +2053,19 @@ cluster_id,
                         PrefetchPhase.WARMUP: "warmup_prefetch",
                         PrefetchPhase.STEADY_STATE: "steady_state_prefetch",
                     }[phase]
+                    # B6: predictive prefetch weights were higher than reactive
+                    # admission (2.0) at every phase, including STEADY_STATE's
+                    # 5.0 -- asserting speculative, unconfirmed admissions are
+                    # worth 2.5x a cloud-confirmed reactive hit. I-13's measured
+                    # pseudo-counts say the opposite: reactive averages 12.45
+                    # Tier-2 hits vs predictive's 5.48 (2.7% vs 36.2% never hit).
+                    # Reactive stays at 2.0 (unchanged, elsewhere); predictive
+                    # now scales up from a fraction of it as confidence in the
+                    # phase increases, capping at parity, not above it.
                     weight = {
-                        PrefetchPhase.COLD_START: 1.0,
-                        PrefetchPhase.WARMUP: 2.0,
-                        PrefetchPhase.STEADY_STATE: 5.0,
+                        PrefetchPhase.COLD_START: 0.5,
+                        PrefetchPhase.WARMUP: 0.75,
+                        PrefetchPhase.STEADY_STATE: 1.0,
                     }[phase]
 
                     for doc_id, vector in zip(unique_ids, vectors):

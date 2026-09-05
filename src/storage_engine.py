@@ -146,16 +146,22 @@ class StorageEngine:
         # Per co-evolutionary loop: anchor weight callback for T2 eviction
         self._anchor_weight_callback = None  # Set by HybridRouter
 
-        # Eviction mode: "anchor" (confidence cascade) or "lru" (strict timestamp)
+        # Eviction mode: "anchor" (B5 key), "lru", "fifo", or "random"
         self.eviction_mode = getattr(config, "EVICTION_MODE", "anchor")
         # B5 ablation: force beta=1.0 (plain LRFU on doc_value alone), isolating
         # the multiplicative key shape from the confidence-relative scaling.
         self.disable_beta = getattr(config, "B5_DISABLE_BETA", False)
+        # P3 item 1: seeded RNG for eviction_mode="random" -- seed recorded in
+        # eviction_telemetry so the manifest carries it.
+        self._eviction_rng_seed = getattr(config, "EVICTION_RNG_SEED", 42)
+        self._rng = np.random.default_rng(self._eviction_rng_seed)
         # Eviction telemetry (0.3): the anchor scan silently skips two very
         # different populations -- docs never tagged, and docs whose anchor was
         # deleted. Counting them separately decides whether orphan handling
         # needs a reassign path or a default-confidence path.
         self.eviction_telemetry = {
+            "eviction_mode": self.eviction_mode,
+            "eviction_rng_seed": self._eviction_rng_seed,
             "path_cascade": 0,        # dead-anchor cascade produced a victim
             "path_weakest_scan": 0,   # confidence scan produced a victim
             "path_weight_fallback": 0,  # fell through to get_weakest_dynamic_vector
@@ -678,9 +684,13 @@ class StorageEngine:
             MAX_EVICT_PER_ADMIT = 50  # Safety limit per single admission
             evict_count = 0
             while not self.has_dynamic_space(1) and evict_count < MAX_EVICT_PER_ADMIT:
-                # Per eviction mode: choose anchor-weight or strict LRU
+                # Per eviction mode: choose anchor-weight, strict LRU, FIFO, or random
                 if self.eviction_mode == "lru":
                     evict_id = self._evict_by_lru()
+                elif self.eviction_mode == "fifo":
+                    evict_id = self._evict_by_fifo()
+                elif self.eviction_mode == "random":
+                    evict_id = self._evict_by_random()
                 else:
                     evict_id = self._evict_by_anchor_strength()
                     if not evict_id:
@@ -1163,6 +1173,33 @@ class StorageEngine:
                 )
 
             return oldest_id
+
+    def _evict_by_fifo(self) -> Optional[str]:
+        """Evict the oldest still-resident admission, by admission order.
+
+        Per ablation baseline (P3): pure FIFO, no recency or anchor signal.
+        dynamic_metadata is insertion-ordered (Python dict, admission order);
+        _compact_dynamic_storage() rebuilds it by iterating dynamic_ids in the
+        same order, so this stays correct across compactions.
+        """
+        with self.lock:
+            for vid in self.dynamic_metadata:
+                if vid not in self.deleted_ids:
+                    return vid
+            return None
+
+    def _evict_by_random(self) -> Optional[str]:
+        """Evict a uniformly random resident. Seeded (see __init__).
+
+        Per ablation baseline (P3): per I-2, QReCC's median reuse distance is
+        2.0 and CAsT-K250's max reuse distance (193) is under K=250, so a
+        policy that beats this is doing real work, not benefiting from slack.
+        """
+        with self.lock:
+            live = [vid for vid in self.dynamic_metadata if vid not in self.deleted_ids]
+            if not live:
+                return None
+            return str(self._rng.choice(live))
 
     def update_dynamic_weight(self, vec_id: str, delta: float):
         """Update vector weight (reinforcement learning)."""

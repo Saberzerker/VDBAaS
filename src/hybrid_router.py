@@ -367,13 +367,24 @@ class HybridRouter:
         driven the same way anchors are, not per-eviction-scan.
         """
         with self._overhead_lock:
-            return {
+            stats = {
                 "neighborhood_check_s": self._overhead_neighborhood_check_s,
                 "speculative_cloud_s": self._overhead_speculative_cloud_s,
                 "batch_fetch_s": self._overhead_batch_fetch_s,
                 "shadow_probe_s": self._overhead_shadow_probe_s,
                 "shadow_probe_count": self._overhead_shadow_probe_count,
             }
+        # Shadow-probe-accounting addition: total cloud calls (all types, one
+        # counter in QdrantCloudClient regardless of which code path fired
+        # them) and the adaptive-threshold outcome count, to state directly
+        # whether ADAPTIVE_GATE=False discarded every recorded probe outcome.
+        stats["cloud_call_stats"] = self.cloud_vdb.get_call_stats()
+        stats["adaptive_threshold_outcomes_recorded"] = (
+            self._hybrid_gate.adaptive_threshold._query_count
+        )
+        from src.config import ADAPTIVE_GATE
+        stats["adaptive_gate_enabled"] = bool(ADAPTIVE_GATE)
+        return stats
 
     def search(
         self,

@@ -36,6 +36,23 @@ class QdrantCloudClient:
         self._ensure_collection_exists()
         print(f"[QDRANT] OK Connected to collection '{collection_name}'")
 
+        # A2/shadow-probe accounting: every cloud interaction goes through this
+        # one client, regardless of which router code path triggers it (routing
+        # fallback, speculative race, shadow probe, prefetch). One counter here
+        # is the true total; callers tag WHICH calls were probes via their own
+        # per-query "shadow_probe" flag rather than this class knowing about it.
+        self.search_call_count = 0
+        self.search_total_latency_ms = 0.0
+        self.batch_fetch_call_count = 0
+
+    def get_call_stats(self) -> dict:
+        """Cumulative cloud-call counts since process start (not reset-on-read)."""
+        return {
+            "search_call_count": self.search_call_count,
+            "search_total_latency_ms": self.search_total_latency_ms,
+            "batch_fetch_call_count": self.batch_fetch_call_count,
+        }
+
     def _ensure_collection_exists(self):
         """Create collection if doesn't exist."""
         try:
@@ -118,6 +135,8 @@ class QdrantCloudClient:
                 )
 
             latency_ms = (time.time() - start_time) * 1000
+            self.search_call_count += 1
+            self.search_total_latency_ms += latency_ms
 
             ids = [
                 external_doc_id(result.id, getattr(result, "payload", None))
@@ -149,6 +168,7 @@ class QdrantCloudClient:
             Missing IDs produce None entries.
         """
         try:
+            self.batch_fetch_call_count += 1
             # BATCH RETRIEVE (single API call)
             normalized_ids = [to_qdrant_point_id(point_id) for point_id in ids]
             records = self.client.retrieve(

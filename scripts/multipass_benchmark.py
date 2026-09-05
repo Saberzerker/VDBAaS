@@ -271,6 +271,11 @@ def main():
                 "gate_candidate_cosines": result.get("gate_candidate_cosines"),
                 "gate_candidate_bm25_raw": result.get("gate_candidate_bm25_raw"),
                 "quality_floor_reject": bool(result.get("quality_floor_reject")),
+                # Shadow-probe accounting: True iff THIS query fired a probe.
+                # result["shadow_probe"] is only set on the should_serve_locally
+                # branch, so default False for cloud-served queries (no probe
+                # possible there -- the query itself IS the cloud call).
+                "shadow_probe": bool(result.get("shadow_probe")),
             })
 
         pass_time = time.time() - pass_start

@@ -697,6 +697,12 @@ class StorageEngine:
                     evict_id = self._evict_by_fifo()
                 elif self.eviction_mode == "random":
                     evict_id = self._evict_by_random()
+                elif self.eviction_mode == "anchor_legacy":
+                    evict_id = self._evict_by_anchor_strength_legacy()
+                    if not evict_id:
+                        evict_id = self._evict_by_lru()
+                        if evict_id:
+                            self.eviction_telemetry["path_lru_fallback"] += 1
                 else:
                     evict_id = self._evict_by_anchor_strength()
                     if not evict_id:
@@ -1149,6 +1155,52 @@ class StorageEngine:
                 self.eviction_telemetry["victim_orphan_n"] += 1
             else:
                 self.eviction_telemetry["victim_live_n"] += 1
+
+        return weakest_doc
+
+    def _evict_by_anchor_strength_legacy(self) -> Optional[str]:
+        """Pre-B5 (B2-era) key: lexicographic (confidence, last_accessed).
+
+        Kept only as an explicit, reproducible "anchor-as-was" arm for the P3
+        policy-axis comparison -- not used by default. See B5's commit message
+        for why the lexicographic key was replaced.
+        """
+        if not self._anchor_weight_callback:
+            return None
+
+        orphan_default = self._anchor_weight_callback.get_median_confidence()
+        if orphan_default is None:
+            orphan_default = 0.0
+
+        tel = self.eviction_telemetry
+        weakest_doc = None
+        weakest_key = None
+        weakest_is_orphan = False
+        for vid, meta in self.dynamic_metadata.items():
+            if vid in self.deleted_ids:
+                continue
+            tel["scanned"] += 1
+            anchor_id = meta.get("anchor_id")
+            if anchor_id is None:
+                tel["skip_no_anchor_id"] += 1
+                continue
+            confidence = self._anchor_weight_callback.get_confidence(anchor_id)
+            is_orphan = confidence is None
+            if is_orphan:
+                confidence = orphan_default
+                tel["orphan_ranked"] += 1
+            key = (confidence, meta.get("last_accessed", 0))
+            if weakest_key is None or key < weakest_key:
+                weakest_key = key
+                weakest_doc = vid
+                weakest_is_orphan = is_orphan
+
+        if weakest_doc:
+            tel["path_weakest_scan"] += 1
+            if weakest_is_orphan:
+                tel["victim_orphan_n"] += 1
+            else:
+                tel["victim_live_n"] += 1
 
         return weakest_doc
 

@@ -105,8 +105,9 @@ def main():
     parser.add_argument("--disable-beta", action="store_true",
                         help="B5 ablation: force beta=1.0 in the eviction key (plain LRFU on doc_value alone).")
     parser.add_argument("--eviction-mode", default=None,
-                        choices=["anchor", "lru", "fifo", "random"],
-                        help="Override StorageEngine.eviction_mode (default: anchor).")
+                        choices=["anchor", "lru", "fifo", "random", "anchor_legacy"],
+                        help="Override StorageEngine.eviction_mode (default: anchor). "
+                             "anchor_legacy = pre-B5 lexicographic (confidence, last_accessed) key.")
     parser.add_argument("--eviction-seed", type=int, default=None,
                         help="Seed for eviction_mode=random.")
     args = parser.parse_args()

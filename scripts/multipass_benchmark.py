@@ -225,6 +225,9 @@ def main():
             "tier1_pct": round(source_counts["tier1"] / total_queries * 100, 1),
             "tier2_pct": round(source_counts["tier2"] / total_queries * 100, 1),
             "tier3_pct": round(source_counts["tier3"] / total_queries * 100, 1),
+            # P1 item 3: fraction of queries whose gate lookup found a containing
+            # basin at all -- read every anchor-side number against this.
+            "basin_match_rate": round(bench.router.get_basin_match_rate(), 4),
             "avg_latency_ms": round(np.mean(latencies), 1),
             "p50_latency_ms": round(np.median(latencies), 1),
             "anchors_total": anchor_stats.get("total_anchors", 0),

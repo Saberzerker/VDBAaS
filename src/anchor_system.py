@@ -185,6 +185,14 @@ class AnchorSystem:
         # alpha, centroid noise) varied run to run on identical input.
         self._rng = np.random.default_rng(RNG_SEED)
 
+        # P1 item 3 (corrected): fraction of queries that matched a basin that
+        # existed BEFORE this query. Must be counted here, inside
+        # find_matching_anchor(), not after absorb-or-create has run -- by then
+        # an unmatched query already has its own same-point anchor (radius 0),
+        # which trivially self-matches and would make the rate read ~1.0 always.
+        self._basin_query_count = 0
+        self._basin_match_count = 0
+
         # Per Tier 1 density epsilon: set externally via configure_from_corpus_shape()
         self._epsilon = DEFAULT_EPSILON
 
@@ -495,6 +503,18 @@ class AnchorSystem:
             f"strength={anchor.strength:.1f}, type={anchor.anchor_type.value}"
         )
 
+    def get_basin_match_rate(self) -> float:
+        """Fraction of queries so far that matched a basin formed by an earlier
+        query (i.e. find_matching_anchor() found an existing anchor within
+        epsilon, before this query's own anchor -- if any -- was created).
+
+        P1 item 3: every anchor-side number (formation, decay, eviction ranking)
+        should be read against this -- it was 1.6% on QReCC (I-2).
+        """
+        if self._basin_query_count == 0:
+            return 0.0
+        return self._basin_match_count / self._basin_query_count
+
     def belongs_to(
         self,
         query_vector: np.ndarray,
@@ -533,6 +553,8 @@ class AnchorSystem:
         best_id = None
         best_dist = float('inf')
 
+        self._basin_query_count += 1
+
         for anchor_id, anchor in self.anchors.items():
             # Per DORMANT removal: all active anchors participate in matching.
             # Evicted anchors (confidence < DEATH_FLOOR) are removed from self.anchors.
@@ -545,6 +567,7 @@ class AnchorSystem:
         # Only absorb if query is within epsilon of the closest anchor centroid.
         # If the closest anchor is farther than epsilon, create a new anchor.
         if best_id is not None and best_dist <= self._epsilon:
+            self._basin_match_count += 1
             # Per Phase 3: record transition for matched anchor
             # Per co-evolutionary loop: weight by source anchor confidence
             # Guard: _last_anchor_id may have been evicted by decay

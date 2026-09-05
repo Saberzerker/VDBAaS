@@ -127,11 +127,6 @@ class HybridRouter:
         self.prefetch_enabled = prefetch_enabled
 
         self.query_count = 0
-        # P1 item 3: fraction of queries whose gate-threshold lookup found a
-        # containing basin at all (vs. every query falling outside all basins).
-        # Per I-2, this is the number QReCC's 1.6% figure and the anchor n-count
-        # reconciliation approximated after the fact -- worth having live.
-        self._basin_match_count = 0
         self._current_anchor_id: Optional[int] = None
         self.prefetch_cache_hits = 0
         self.prefetch_cache_misses = 0
@@ -341,14 +336,16 @@ class HybridRouter:
         )
 
     def get_basin_match_rate(self) -> float:
-        """Fraction of queries so far whose gate-lookup found a containing basin.
+        """See AnchorSystem.get_basin_match_rate.
 
-        P1 item 3: every anchor-side number (formation, decay, eviction ranking)
-        should be read against this -- it was 1.6% on QReCC (I-2).
+        P1 item 3 (corrected): the count lives on AnchorSystem now --
+        find_matching_anchor() is the one place that sees whether a query
+        matched a PRE-EXISTING basin, before absorb-or-create might create a
+        same-point anchor for it. Counting after that creation (this method's
+        first version) made the rate read ~1.0 always, since an unmatched
+        query's own just-created anchor trivially self-matches.
         """
-        if self.query_count == 0:
-            return 0.0
-        return self._basin_match_count / self.query_count
+        return self.anchor_system.get_basin_match_rate()
 
     def search(
         self,
@@ -587,8 +584,6 @@ cluster_id,
                 if dist < _best_dist:
                     _best_dist = dist
                     matching_anchor_id = aid
-        if matching_anchor_id is not None:
-            self._basin_match_count += 1
 
         if all_local_results and len(all_local_results) >= k:
             try:
@@ -1013,8 +1008,6 @@ cluster_id,
                 if dist < _best_dist:
                     _best_dist = dist
                     matching_anchor_id = aid
-        if matching_anchor_id is not None:
-            self._basin_match_count += 1
 
         if local_has_k_results:
             try:

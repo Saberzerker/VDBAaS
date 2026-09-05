@@ -203,6 +203,14 @@ def main():
             qvec = query_embeddings[i]
             metadata = query_metadata[i] if query_metadata else {}
 
+            # P3 item 4: qrels residency in Tier 2, captured BEFORE this query's
+            # own admissions -- "was a relevant doc already cached going in."
+            exp_pre = expected_ids[i] if expected_ids and i < len(expected_ids) else []
+            exp_pre_strs = [str(e) for e in exp_pre] if exp_pre else []
+            qrels_resident_pre = any(
+                bench.local_vdb.storage.has_dynamic_id(d) for d in exp_pre_strs
+            ) if exp_pre_strs else None
+
             # Route through the system
             result = bench.router.search(
                 query_vector=qvec, query_id=qid, query_text=qtext, k=args.top_k
@@ -241,6 +249,7 @@ def main():
                 ndcg_q = None
             per_query_records.append({
                 "query_id": qid, "source": source, "ndcg_at_5": ndcg_q,
+                "qrels_resident_pre": qrels_resident_pre,
             })
 
         pass_time = time.time() - pass_start

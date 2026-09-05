@@ -42,6 +42,10 @@ from src.quantization import INT8Quantizer
 
 logger = logging.getLogger(__name__)
 
+# B5: decay rate for doc_value = weight * LAMBDA_DOC ** query_gap, in query
+# units now that last_accessed is a query ordinal (P0 fix 4), not wall-clock.
+LAMBDA_DOC = 0.99
+
 
 class StorageEngine:
     """
@@ -144,6 +148,9 @@ class StorageEngine:
 
         # Eviction mode: "anchor" (confidence cascade) or "lru" (strict timestamp)
         self.eviction_mode = getattr(config, "EVICTION_MODE", "anchor")
+        # B5 ablation: force beta=1.0 (plain LRFU on doc_value alone), isolating
+        # the multiplicative key shape from the confidence-relative scaling.
+        self.disable_beta = getattr(config, "B5_DISABLE_BETA", False)
         # Eviction telemetry (0.3): the anchor scan silently skips two very
         # different populations -- docs never tagged, and docs whose anchor was
         # deleted. Counting them separately decides whether orphan handling
@@ -1062,25 +1069,31 @@ class StorageEngine:
 
         # B1: the dead-anchor cascade is removed. It selected the same basin the
         # weakest-confidence scan below would select, but returned dead_docs[0] in
-        # arbitrary set order, bypassing the (confidence, last_accessed) tie-break --
-        # a strictly worse duplicate of the scan. Removing it also dissolves the
-        # threshold inconsistency (CONFIDENCE_EVICT_FLOOR=0.02 marks an anchor dead at
+        # arbitrary set order, bypassing the tie-break -- a strictly worse
+        # duplicate of the scan. Removing it also dissolves the threshold
+        # inconsistency (CONFIDENCE_EVICT_FLOOR=0.02 marks an anchor dead at
         # strength<0.20 while DECAY_STRENGTH_FLOOR only deletes below 0.05, and
         # _evict_anchor() has no callers) without moving either floor, since nothing
         # else in the eviction path reads CONFIDENCE_EVICT_FLOOR.
 
-        # Find document from weakest anchor.
-        # S3: tie-break on last_accessed so equal-confidence residents (the
-        # common case once confidence saturates at 1.0) are ordered by recency
-        # rather than by dict insertion order.
+        # B5 (supersedes B2's orphan_default and B3): the old key was
+        # (confidence, last_accessed) -- lexicographic, so confidence compares
+        # first and last_accessed only breaks exact ties. Any scalar default for
+        # orphans then lands somewhere in the live confidence distribution and
+        # fixes their priority absolutely (B2's median made them rank above half
+        # of live, live-minimum would make them always-first -- the correct
+        # value flips by orders of magnitude between workloads, which is the
+        # tell that the key SHAPE was wrong). Multiplicative removes the
+        # ordering: key = doc_value * beta, where doc_value = weight * decay is
+        # the document's own access record and beta scales it by how the
+        # document's basin compares to the median live basin. An orphan's own
+        # record is what selects it now, not where a default sits.
+        median_conf = self._anchor_weight_callback.get_median_confidence()
+
+        tel = self.eviction_telemetry
         weakest_doc = None
         weakest_key = None
         weakest_is_orphan = False
-        orphan_default = self._anchor_weight_callback.get_median_confidence()
-        if orphan_default is None:
-            orphan_default = 0.0
-
-        tel = self.eviction_telemetry
         for vid, meta in self.dynamic_metadata.items():
             if vid in self.deleted_ids:
                 continue
@@ -1092,14 +1105,18 @@ class StorageEngine:
             confidence = self._anchor_weight_callback.get_confidence(anchor_id)
             is_orphan = confidence is None
             if is_orphan:
-                # B2: the anchor was deleted. Previously these were skipped, which
-                # made ~98.7% of Tier 2 structurally unevictable and concentrated
-                # every eviction on the few documents in live basins. Rank them at
-                # the median live confidence so orphans and live-basin documents
-                # compete on one scale and last_accessed becomes the discriminator.
-                confidence = orphan_default
                 tel["orphan_ranked"] += 1
-            key = (confidence, meta.get("last_accessed", 0))
+
+            # beta unresolvable (orphan, no live anchors, or the beta≡1 ablation)
+            # -> 1.0, i.e. doc_value alone decides -- plain LRFU.
+            if is_orphan or self.disable_beta or not median_conf:
+                beta = 1.0
+            else:
+                beta = min(2.0, max(0.5, confidence / median_conf))
+
+            query_gap = max(0, self.query_num - meta.get("last_accessed", 0))
+            doc_value = meta.get("weight", 1.0) * (LAMBDA_DOC ** query_gap)
+            key = doc_value * beta
             if weakest_key is None or key < weakest_key:
                 weakest_key = key
                 weakest_doc = vid
@@ -1108,7 +1125,7 @@ class StorageEngine:
         if weakest_doc:
             logger.debug(
                 f"[EVICTION] Anchor-weight: evicting doc {weakest_doc} "
-                f"(anchor confidence={weakest_key[0]:.3f})"
+                f"(doc_value*beta={weakest_key:.4f})"
             )
             self.eviction_telemetry["path_weakest_scan"] += 1
             if weakest_is_orphan:

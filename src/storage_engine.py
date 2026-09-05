@@ -779,34 +779,43 @@ class StorageEngine:
         new_metadata = {}
         new_vectors_cache = {}
 
-        for new_local_idx, vec_id in enumerate(active_ids):
-            # Per compaction fix: try cache first, then FAISS reconstruct.
-            # get_vector_by_id only checks dynamic_vectors_cache and returns None
-            # for vectors not cached, which causes compaction to drop them entirely.
-            vector = self.dynamic_vectors_cache.get(vec_id)
-            if vector is None:
-                # Fall back to FAISS reconstruct using local_idx from metadata
-                meta = self.dynamic_metadata.get(vec_id)
-                if meta is not None:
-                    local_idx = meta.get("local_idx")
-                    if local_idx is not None and local_idx < self.dynamic_index.ntotal:
-                        try:
-                            vector = self.dynamic_index.reconstruct(int(local_idx))
-                        except Exception:
-                            continue
+        # P0 fix 1: faiss HNSW add() is nondeterministic under multiple OpenMP
+        # threads (faiss #983, #2548) -- the neighbour graph built here can differ
+        # run to run, cascading into different retrieval/eviction/compaction
+        # timing. Index is <2710 vectors, so single-threaded add costs nothing.
+        _prev_omp_threads = faiss.omp_get_max_threads()
+        faiss.omp_set_num_threads(1)
+        try:
+            for new_local_idx, vec_id in enumerate(active_ids):
+                # Per compaction fix: try cache first, then FAISS reconstruct.
+                # get_vector_by_id only checks dynamic_vectors_cache and returns None
+                # for vectors not cached, which causes compaction to drop them entirely.
+                vector = self.dynamic_vectors_cache.get(vec_id)
                 if vector is None:
-                    continue
+                    # Fall back to FAISS reconstruct using local_idx from metadata
+                    meta = self.dynamic_metadata.get(vec_id)
+                    if meta is not None:
+                        local_idx = meta.get("local_idx")
+                        if local_idx is not None and local_idx < self.dynamic_index.ntotal:
+                            try:
+                                vector = self.dynamic_index.reconstruct(int(local_idx))
+                            except Exception:
+                                continue
+                    if vector is None:
+                        continue
 
-            new_index.add(vector.reshape(1, -1).astype("float32"))
-            new_ids.append(vec_id)
+                new_index.add(vector.reshape(1, -1).astype("float32"))
+                new_ids.append(vec_id)
 
-            meta = dict(self.dynamic_metadata[vec_id])
-            meta["local_idx"] = new_local_idx
-            new_metadata[vec_id] = meta
+                meta = dict(self.dynamic_metadata[vec_id])
+                meta["local_idx"] = new_local_idx
+                new_metadata[vec_id] = meta
 
-            cached_vector = self.dynamic_vectors_cache.get(vec_id)
-            if cached_vector is not None:
-                new_vectors_cache[vec_id] = cached_vector
+                cached_vector = self.dynamic_vectors_cache.get(vec_id)
+                if cached_vector is not None:
+                    new_vectors_cache[vec_id] = cached_vector
+        finally:
+            faiss.omp_set_num_threads(_prev_omp_threads)
 
         self.dynamic_index = new_index
         self.dynamic_ids = new_ids

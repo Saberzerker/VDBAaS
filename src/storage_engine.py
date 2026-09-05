@@ -136,7 +136,10 @@ class StorageEngine:
             "path_weight_fallback": 0,  # fell through to get_weakest_dynamic_vector
             "path_lru_fallback": 0,   # reserved for S3
             "skip_no_anchor_id": 0,   # meta["anchor_id"] is None
-            "skip_dead_anchor": 0,    # tagged, but get_confidence() -> None
+            "skip_dead_anchor": 0,    # tagged, but get_confidence() -> None (pre-B2)
+            "orphan_ranked": 0,       # B2: orphan given the median live confidence
+            "victim_orphan_n": 0,
+            "victim_live_n": 0,
             "scanned": 0,
             "victim_weight_sum": 0.0,
             "victim_weight_n": 0,
@@ -1054,6 +1057,10 @@ class StorageEngine:
         # rather than by dict insertion order.
         weakest_doc = None
         weakest_key = None
+        weakest_is_orphan = False
+        orphan_default = self._anchor_weight_callback.get_median_confidence()
+        if orphan_default is None:
+            orphan_default = 0.0
 
         tel = self.eviction_telemetry
         for vid, meta in self.dynamic_metadata.items():
@@ -1065,15 +1072,20 @@ class StorageEngine:
                 tel["skip_no_anchor_id"] += 1
                 continue
             confidence = self._anchor_weight_callback.get_confidence(anchor_id)
-            if confidence is None:
-                # Tagged, but the anchor has been deleted -> orphan. These are
-                # invisible to this policy and can never be chosen as victims.
-                tel["skip_dead_anchor"] += 1
-                continue
+            is_orphan = confidence is None
+            if is_orphan:
+                # B2: the anchor was deleted. Previously these were skipped, which
+                # made ~98.7% of Tier 2 structurally unevictable and concentrated
+                # every eviction on the few documents in live basins. Rank them at
+                # the median live confidence so orphans and live-basin documents
+                # compete on one scale and last_accessed becomes the discriminator.
+                confidence = orphan_default
+                tel["orphan_ranked"] += 1
             key = (confidence, meta.get("last_accessed", 0))
             if weakest_key is None or key < weakest_key:
                 weakest_key = key
                 weakest_doc = vid
+                weakest_is_orphan = is_orphan
 
         if weakest_doc:
             logger.debug(
@@ -1081,6 +1093,10 @@ class StorageEngine:
                 f"(anchor confidence={weakest_key[0]:.3f})"
             )
             self.eviction_telemetry["path_weakest_scan"] += 1
+            if weakest_is_orphan:
+                self.eviction_telemetry["victim_orphan_n"] += 1
+            else:
+                self.eviction_telemetry["victim_live_n"] += 1
 
         return weakest_doc
 

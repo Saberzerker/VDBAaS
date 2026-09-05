@@ -1066,6 +1066,15 @@ class AnchorSystem:
                 return aid
         return None
 
+    def get_median_confidence(self) -> Optional[float]:
+        """Median confidence over currently live anchors, for orphan ranking (B2)."""
+        vals = [a.confidence for a in self.anchors.values()]
+        if not vals:
+            return None
+        vals.sort()
+        n = len(vals)
+        return vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
+
     def get_confidence(self, anchor_id: int) -> Optional[float]:
         """Return anchor confidence for T2 eviction priority."""
         if anchor_id in self.anchors:

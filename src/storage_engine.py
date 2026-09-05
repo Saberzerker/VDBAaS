@@ -161,6 +161,14 @@ class StorageEngine:
         # (spread across [0.5, 2.0]) or acting as a binary switch (piled at the
         # clamp bounds) or inert (piled at 1.0).
         self._beta_samples: List[float] = []
+        # B5 key-computation audit: is query_gap actually varying (P0 fix 4's
+        # query-ordinal unit reaching this scan), and how spread out is
+        # doc_value? Same reset-on-read convention as beta.
+        self._query_gap_samples: List[int] = []
+        self._doc_value_samples: List[float] = []
+        self._weight_default_n = 0   # meta had no "weight" key at all
+        self._weight_scan_n = 0
+        self._raw_gap_negative_n = 0  # query_num - last_accessed < 0 before the max(0,...) clamp
         # Eviction telemetry (0.3): the anchor scan silently skips two very
         # different populations -- docs never tagged, and docs whose anchor was
         # deleted. Counting them separately decides whether orphan handling
@@ -1137,8 +1145,20 @@ class StorageEngine:
                 beta = min(2.0, max(0.5, confidence / median_conf))
             self._beta_samples.append(beta)
 
-            query_gap = max(0, self.query_num - meta.get("last_accessed", 0))
-            doc_value = meta.get("weight", 1.0) * (LAMBDA_DOC ** query_gap)
+            # Audit: raw gap before the max(0, ...) clamp -- a negative value
+            # here means last_accessed and self.query_num are not in the same
+            # unit (e.g. one is still wall-clock seconds).
+            raw_gap = self.query_num - meta.get("last_accessed", 0)
+            query_gap = max(0, raw_gap)
+            if raw_gap < 0:
+                self._raw_gap_negative_n += 1
+            self._weight_scan_n += 1
+            if "weight" not in meta:
+                self._weight_default_n += 1
+            weight = meta.get("weight", 1.0)
+            doc_value = weight * (LAMBDA_DOC ** query_gap)
+            self._query_gap_samples.append(query_gap)
+            self._doc_value_samples.append(doc_value)
             key = doc_value * beta
             if weakest_key is None or key < weakest_key:
                 weakest_key = key
@@ -1330,6 +1350,33 @@ class StorageEngine:
             else:
                 tel["beta_n"] = 0
             self._beta_samples = []
+
+            # B5 key-computation audit: query_gap / doc_value distributions,
+            # weight-default fallback rate, and the raw-gap sign check.
+            gaps = self._query_gap_samples
+            vals = self._doc_value_samples
+            if gaps:
+                garr = np.array(gaps, dtype=float)
+                varr = np.array(vals, dtype=float)
+                tel["query_gap_n"] = len(garr)
+                tel["query_gap_distinct"] = int(len(set(gaps)))
+                tel["query_gap_min"] = float(garr.min())
+                tel["query_gap_median"] = float(np.percentile(garr, 50))
+                tel["query_gap_max"] = float(garr.max())
+                tel["doc_value_distinct"] = int(len(set(np.round(varr, 6).tolist())))
+                tel["doc_value_min"] = float(varr.min())
+                tel["doc_value_median"] = float(np.percentile(varr, 50))
+                tel["doc_value_max"] = float(varr.max())
+            else:
+                tel["query_gap_n"] = 0
+            tel["raw_gap_negative_n"] = self._raw_gap_negative_n
+            tel["weight_default_n"] = self._weight_default_n
+            tel["weight_scan_n"] = self._weight_scan_n
+            self._query_gap_samples = []
+            self._doc_value_samples = []
+            self._raw_gap_negative_n = 0
+            self._weight_default_n = 0
+            self._weight_scan_n = 0
 
             return tel
 

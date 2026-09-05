@@ -22,9 +22,18 @@ import sys
 # children. Without it, str hash randomization makes set/dict iteration order
 # (e.g. any list(some_set)) vary run to run on identical input. Must be the
 # first thing this script does, before any other import.
+#
+# os.execv is the standard self-reexec pattern but is silently inert here: on
+# this Windows/venv setup the child never runs and the parent exits 0 without
+# error, so the reexec looked like a no-op (verified: PYTHONHASHSEED stayed
+# unset after the "reexec"). subprocess.run + propagate the exit code actually
+# replaces this process's effect and passes stdio through untouched.
 if os.environ.get("PYTHONHASHSEED") != "0":
-    os.environ["PYTHONHASHSEED"] = "0"
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    import subprocess
+
+    env = dict(os.environ, PYTHONHASHSEED="0")
+    result = subprocess.run([sys.executable] + sys.argv, env=env)
+    sys.exit(result.returncode)
 
 import argparse
 import json

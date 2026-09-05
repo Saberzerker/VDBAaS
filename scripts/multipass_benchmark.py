@@ -192,6 +192,7 @@ def main():
 
         pass_start = time.time()
         pass_results = []
+        per_query_records = []  # P3 item (b): source + per-query nDCG for source-conditioned analysis
         source_counts = {"tier1": 0, "tier2": 0, "tier3": 0, "other": 0}
         latencies = []
 
@@ -229,6 +230,17 @@ def main():
 
             if exp_strs:
                 pass_results.append((predicted_ids[:args.top_k], exp_strs))
+                # P3 item (b): per-query nDCG@5, same formula as compute_retrieval_metrics
+                top5 = predicted_ids[:5]
+                dcg = sum(1.0 / np.log2(r + 2) for r, d in enumerate(top5) if d in exp_strs)
+                n_rel = min(len(exp_strs), 5)
+                idcg = sum(1.0 / np.log2(r + 2) for r in range(n_rel))
+                ndcg_q = dcg / idcg if idcg > 0 else 0.0
+            else:
+                ndcg_q = None
+            per_query_records.append({
+                "query_id": qid, "source": source, "ndcg_at_5": ndcg_q,
+            })
 
         pass_time = time.time() - pass_start
         total_queries = len(query_ids)
@@ -294,11 +306,14 @@ def main():
         audit_dir.mkdir(parents=True, exist_ok=True)
         admission_log_path = audit_dir / f"pass{pass_num}_admission_log.json"
         reuse_log_path = audit_dir / f"pass{pass_num}_reuse_log.json"
+        per_query_path = audit_dir / f"pass{pass_num}_per_query.json"
         try:
             with open(admission_log_path, "w") as f:
                 json.dump(router.prefetch_admission_log, f, indent=2)
             with open(reuse_log_path, "w") as f:
                 json.dump(router.reuse_log, f, indent=2)
+            with open(per_query_path, "w") as f:
+                json.dump(per_query_records, f, indent=2)
             print(f"  Admission log: {len(router.prefetch_admission_log)} entries -> {admission_log_path}")
             print(f"  Reuse log:     {len(router.reuse_log)} entries -> {reuse_log_path}")
         except Exception as e:

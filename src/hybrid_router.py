@@ -708,10 +708,14 @@ cluster_id,
                         (same as reactive cache) since they're confirmed-relevant.
                         """
                         try:
-                            _sp_wait_start = time.time()
-                            sp_ids, sp_scores, _ = future.result(timeout=5.0)
+                            sp_ids, sp_scores, sp_latency_ms = future.result(timeout=5.0)
+                            # Correction: timing the .result() call itself measures
+                            # callback-dispatch overhead, not the probe's real cloud
+                            # latency -- add_done_callback only fires once the future
+                            # is already done, so .result() returns instantly. Use
+                            # the search's own reported latency instead.
                             with self._overhead_lock:
-                                self._overhead_shadow_probe_s += time.time() - _sp_wait_start
+                                self._overhead_shadow_probe_s += (sp_latency_ms or 0.0) / 1000.0
                                 self._overhead_shadow_probe_count += 1
                             if sp_scores:
                                 self._update_adaptive_threshold(float(sp_scores[0]))

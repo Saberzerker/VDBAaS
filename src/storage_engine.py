@@ -155,6 +155,12 @@ class StorageEngine:
         # eviction_telemetry so the manifest carries it.
         self._eviction_rng_seed = getattr(config, "EVICTION_RNG_SEED", 42)
         self._rng = np.random.default_rng(self._eviction_rng_seed)
+        # Beta values seen during eviction scans, since the last telemetry read
+        # (get_eviction_telemetry() resets this -- one read is meant to cover
+        # one pass). Distribution shape tells us whether beta is discriminating
+        # (spread across [0.5, 2.0]) or acting as a binary switch (piled at the
+        # clamp bounds) or inert (piled at 1.0).
+        self._beta_samples: List[float] = []
         # Eviction telemetry (0.3): the anchor scan silently skips two very
         # different populations -- docs never tagged, and docs whose anchor was
         # deleted. Counting them separately decides whether orphan handling
@@ -1123,6 +1129,7 @@ class StorageEngine:
                 beta = 1.0
             else:
                 beta = min(2.0, max(0.5, confidence / median_conf))
+            self._beta_samples.append(beta)
 
             query_gap = max(0, self.query_num - meta.get("last_accessed", 0))
             doc_value = meta.get("weight", 1.0) * (LAMBDA_DOC ** query_gap)
@@ -1254,6 +1261,24 @@ class StorageEngine:
             tel["deleted_ids_n"] = len(self.deleted_ids)
             n = tel.get("victim_weight_n") or 0
             tel["victim_weight_mean"] = (tel["victim_weight_sum"] / n) if n else None
+
+            # B5 beta distribution since the last read (one read = one pass).
+            samples = self._beta_samples
+            if samples:
+                arr = np.array(samples, dtype=float)
+                tel["beta_n"] = len(arr)
+                tel["beta_min"] = float(arr.min())
+                tel["beta_p25"] = float(np.percentile(arr, 25))
+                tel["beta_median"] = float(np.percentile(arr, 50))
+                tel["beta_p75"] = float(np.percentile(arr, 75))
+                tel["beta_max"] = float(arr.max())
+                tel["beta_frac_at_0.5"] = float((arr == 0.5).mean())
+                tel["beta_frac_at_2.0"] = float((arr == 2.0).mean())
+                tel["beta_frac_at_1.0"] = float((arr == 1.0).mean())
+            else:
+                tel["beta_n"] = 0
+            self._beta_samples = []
+
             return tel
 
     def get_dynamic_stats(self) -> Dict:

@@ -68,6 +68,9 @@ DEFAULT_EPSILON = 0.05
 # Default max_radius — will be overridden by configure_from_corpus_shape()
 DEFAULT_MAX_RADIUS = 0.12
 
+# P0 fix 3: seed for AnchorSystem._rng (prediction-generation fallback paths).
+RNG_SEED = 42
+
 # ─── Option A: Additive strength, no PERMANENT tier (all anchors decay) ───
 # Strength is additive (unbounded, grows with hits). Confidence mirrors strength
 # for backward compat but is NOT the primary signal.
@@ -175,6 +178,12 @@ class AnchorSystem:
         self.anchor_counter = 0
         self.global_query_count = 0
         self.lock = threading.Lock()
+
+        # P0 fix 3: seeded, instance-local RNG for prediction generation.
+        # generate_predictions() previously called the global np.random,
+        # unseeded -- every fallback/last-resort prediction (interpolation
+        # alpha, centroid noise) varied run to run on identical input.
+        self._rng = np.random.default_rng(RNG_SEED)
 
         # Per Tier 1 density epsilon: set externally via configure_from_corpus_shape()
         self._epsilon = DEFAULT_EPSILON
@@ -647,7 +656,7 @@ class AnchorSystem:
             # Pad with centroid-interpolated if fewer than count
             while len(predictions) < count:
                 top_target = markov_preds[0][0]
-                alpha = np.random.uniform(0.3, 0.7)
+                alpha = self._rng.uniform(0.3, 0.7)
                 interp = alpha * top_target + (1 - alpha) * anchor_vec
                 norm = np.linalg.norm(interp)
                 if norm > 0:
@@ -669,7 +678,7 @@ class AnchorSystem:
             predictions = []
             for i in range(count):
                 pred = momentum * centroid + (1 - momentum) * anchor_vec
-                noise = np.random.normal(0, adaptive_noise, pred.shape)
+                noise = self._rng.normal(0, adaptive_noise, pred.shape)
                 pred = pred + noise
                 norm = np.linalg.norm(pred)
                 if norm > 0:
@@ -683,7 +692,7 @@ class AnchorSystem:
         else:
             predictions = []
             for i in range(count):
-                noise = np.random.normal(0, adaptive_noise * 2, anchor_vec.shape)
+                noise = self._rng.normal(0, adaptive_noise * 2, anchor_vec.shape)
                 pred = anchor_vec + noise
                 norm = np.linalg.norm(pred)
                 if norm > 0:

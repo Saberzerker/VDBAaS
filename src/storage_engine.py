@@ -79,6 +79,18 @@ class StorageEngine:
         # order under parallel local+cloud execution, or on machine speed.
         self.query_num = 0
 
+        # P0 fix 1 (corrected): pin faiss to 1 OpenMP thread process-wide, not
+        # scoped to compaction. HNSW add() is nondeterministic under multiple
+        # threads (faiss #983, #2548), and add() runs on every admit_dynamic()
+        # call via insert_dynamic() -- far more often than compaction, and that
+        # path was unguarded. omp_set_num_threads is a process global; a scoped
+        # save/restore around only compaction still leaves ordinary admission
+        # multithreaded, and coupling the thread count to *when* compaction
+        # happens to fire would make it depend on eviction timing -- the thing
+        # being measured. Setting it once here removes that coupling. Index is
+        # <2710 vectors, so single-threaded faiss costs nothing.
+        faiss.omp_set_num_threads(1)
+
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         # TIER 1: Permanent Layer (Kitchen)
         # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -785,43 +797,34 @@ class StorageEngine:
         new_metadata = {}
         new_vectors_cache = {}
 
-        # P0 fix 1: faiss HNSW add() is nondeterministic under multiple OpenMP
-        # threads (faiss #983, #2548) -- the neighbour graph built here can differ
-        # run to run, cascading into different retrieval/eviction/compaction
-        # timing. Index is <2710 vectors, so single-threaded add costs nothing.
-        _prev_omp_threads = faiss.omp_get_max_threads()
-        faiss.omp_set_num_threads(1)
-        try:
-            for new_local_idx, vec_id in enumerate(active_ids):
-                # Per compaction fix: try cache first, then FAISS reconstruct.
-                # get_vector_by_id only checks dynamic_vectors_cache and returns None
-                # for vectors not cached, which causes compaction to drop them entirely.
-                vector = self.dynamic_vectors_cache.get(vec_id)
+        for new_local_idx, vec_id in enumerate(active_ids):
+            # Per compaction fix: try cache first, then FAISS reconstruct.
+            # get_vector_by_id only checks dynamic_vectors_cache and returns None
+            # for vectors not cached, which causes compaction to drop them entirely.
+            vector = self.dynamic_vectors_cache.get(vec_id)
+            if vector is None:
+                # Fall back to FAISS reconstruct using local_idx from metadata
+                meta = self.dynamic_metadata.get(vec_id)
+                if meta is not None:
+                    local_idx = meta.get("local_idx")
+                    if local_idx is not None and local_idx < self.dynamic_index.ntotal:
+                        try:
+                            vector = self.dynamic_index.reconstruct(int(local_idx))
+                        except Exception:
+                            continue
                 if vector is None:
-                    # Fall back to FAISS reconstruct using local_idx from metadata
-                    meta = self.dynamic_metadata.get(vec_id)
-                    if meta is not None:
-                        local_idx = meta.get("local_idx")
-                        if local_idx is not None and local_idx < self.dynamic_index.ntotal:
-                            try:
-                                vector = self.dynamic_index.reconstruct(int(local_idx))
-                            except Exception:
-                                continue
-                    if vector is None:
-                        continue
+                    continue
 
-                new_index.add(vector.reshape(1, -1).astype("float32"))
-                new_ids.append(vec_id)
+            new_index.add(vector.reshape(1, -1).astype("float32"))
+            new_ids.append(vec_id)
 
-                meta = dict(self.dynamic_metadata[vec_id])
-                meta["local_idx"] = new_local_idx
-                new_metadata[vec_id] = meta
+            meta = dict(self.dynamic_metadata[vec_id])
+            meta["local_idx"] = new_local_idx
+            new_metadata[vec_id] = meta
 
-                cached_vector = self.dynamic_vectors_cache.get(vec_id)
-                if cached_vector is not None:
-                    new_vectors_cache[vec_id] = cached_vector
-        finally:
-            faiss.omp_set_num_threads(_prev_omp_threads)
+            cached_vector = self.dynamic_vectors_cache.get(vec_id)
+            if cached_vector is not None:
+                new_vectors_cache[vec_id] = cached_vector
 
         self.dynamic_index = new_index
         self.dynamic_ids = new_ids

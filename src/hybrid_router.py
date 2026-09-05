@@ -128,6 +128,18 @@ class HybridRouter:
 
         self.query_count = 0
         self._current_anchor_id: Optional[int] = None
+        # A2: background-thread overhead accumulators (prefetch neighborhood
+        # checks, speculative cloud searches, batch fetches, shadow probes).
+        # None of these touch result["latency_ms"] -- they run in
+        # _prefetch_executor / tier_search_executor threads, fired-and-not-
+        # waited-on from search(). Real wall time against the pass, invisible
+        # to the per-query latency metric.
+        self._overhead_lock = threading.Lock()
+        self._overhead_neighborhood_check_s = 0.0
+        self._overhead_speculative_cloud_s = 0.0
+        self._overhead_batch_fetch_s = 0.0
+        self._overhead_shadow_probe_s = 0.0
+        self._overhead_shadow_probe_count = 0
         self.prefetch_cache_hits = 0
         self.prefetch_cache_misses = 0
         self._predictions_matched = 0  # per §19.1: geometric prediction accuracy (deprecated, kept for metrics compat)
@@ -346,6 +358,22 @@ class HybridRouter:
         query's own just-created anchor trivially self-matches.
         """
         return self.anchor_system.get_basin_match_rate()
+
+    def get_overhead_stats(self) -> Dict:
+        """A2: background-thread time spent on prefetch/shadow-probe machinery.
+
+        Snapshot, not reset-on-read (unlike the eviction-side counters) --
+        cumulative since process start, since these times are query-count-
+        driven the same way anchors are, not per-eviction-scan.
+        """
+        with self._overhead_lock:
+            return {
+                "neighborhood_check_s": self._overhead_neighborhood_check_s,
+                "speculative_cloud_s": self._overhead_speculative_cloud_s,
+                "batch_fetch_s": self._overhead_batch_fetch_s,
+                "shadow_probe_s": self._overhead_shadow_probe_s,
+                "shadow_probe_count": self._overhead_shadow_probe_count,
+            }
 
     def search(
         self,
@@ -604,6 +632,13 @@ cluster_id,
                 result["gate_best_bm25_raw"] = gate_diagnostics.get("best_bm25_raw", 0.0)
                 result["gate_best_bm25_norm"] = gate_diagnostics.get("best_bm25_norm", 0.0)
                 result["gate_alpha"] = gate_diagnostics.get("alpha", 0.7)
+                # T1 item E: full per-candidate record, so any future gate variant
+                # (alpha, coupling, an added feature) is an offline recomputation
+                # against logged data rather than a rerun. doc_ids/cosine_scores
+                # are the exact candidate list scored; bm25_raw is keyed by id.
+                result["gate_candidate_ids"] = local_ids
+                result["gate_candidate_cosines"] = cosine_scores
+                result["gate_candidate_bm25_raw"] = gate_diagnostics.get("per_candidate_bm25_raw", {})
             except Exception as e:
                 logger.warning(f"[GATE] Hybrid gate failed for full_hybrid, forcing cloud: {e}")
                 should_serve_locally = False
@@ -1033,6 +1068,13 @@ cluster_id,
                 result["gate_best_bm25_raw"] = gate_diagnostics.get("best_bm25_raw", 0.0)
                 result["gate_best_bm25_norm"] = gate_diagnostics.get("best_bm25_norm", 0.0)
                 result["gate_alpha"] = gate_diagnostics.get("alpha", 0.7)
+                # T1 item E: full per-candidate record, so any future gate variant
+                # (alpha, coupling, an added feature) is an offline recomputation
+                # against logged data rather than a rerun. doc_ids/cosine_scores
+                # are the exact candidate list scored; bm25_raw is keyed by id.
+                result["gate_candidate_ids"] = local_ids
+                result["gate_candidate_cosines"] = cosine_scores
+                result["gate_candidate_bm25_raw"] = gate_diagnostics.get("per_candidate_bm25_raw", {})
 
             except Exception as e:
                 logger.warning(f"[GATE] Hybrid gate failed, forcing cloud: {e}")
@@ -1266,7 +1308,11 @@ cluster_id,
                     to break the vicious cycle of wrong-but-close docs in T2.
                     """
                     try:
+                        _sp_wait_start = time.time()
                         sp_ids, sp_scores, _ = future.result(timeout=5.0)
+                        with self._overhead_lock:
+                            self._overhead_shadow_probe_s += time.time() - _sp_wait_start
+                            self._overhead_shadow_probe_count += 1
                         if sp_scores:
                             self._update_adaptive_threshold(float(sp_scores[0]))
                         if all_local_results and sp_ids:
@@ -2000,6 +2046,10 @@ cluster_id,
         skipped = 0
 
         # Check which predictions are already in Tier 2 (cache hit)
+        # A2: timed separately -- runs in the background prefetch executor,
+        # so it never touches result["latency_ms"], but it's real wall time
+        # against the pass's total duration.
+        _neighborhood_check_start = time.time()
         predictions_to_fetch = []
         for i, pred_vec in enumerate(predictions):
             if self.local_vdb.exists_in_dynamic_neighborhood(
@@ -2008,6 +2058,8 @@ cluster_id,
                 skipped += 1
             else:
                 predictions_to_fetch.append(pred_vec)
+        with self._overhead_lock:
+            self._overhead_neighborhood_check_s += time.time() - _neighborhood_check_start
 
         if not predictions_to_fetch:
             logger.info("[PREFETCH] All predictions already cached!")
@@ -2023,6 +2075,7 @@ cluster_id,
             5 if phase == PrefetchPhase.WARMUP else 3
         )
 
+        _speculative_cloud_start = time.time()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_pred = {
                 executor.submit(self.cloud_vdb.search, pred_vec, 3): (i, pred_vec)
@@ -2037,6 +2090,8 @@ cluster_id,
                     all_scores.extend(pred_scores)
                 except Exception as e:
                     logger.warning(f"[PREFETCH] Prediction {pred_idx} failed: {e}")
+        with self._overhead_lock:
+            self._overhead_speculative_cloud_s += time.time() - _speculative_cloud_start
 
         # Batch fetch vectors from cloud and admit to Tier 2
         if all_doc_ids:
@@ -2045,7 +2100,10 @@ cluster_id,
                 unique_ids = unique_ids[:space_available]
 
                 logger.info(f"[PREFETCH] Batch fetching {len(unique_ids)} vectors...")
+                _batch_fetch_start = time.time()
                 vectors = self.cloud_vdb.get_vectors_by_ids(unique_ids)
+                with self._overhead_lock:
+                    self._overhead_batch_fetch_s += time.time() - _batch_fetch_start
 
                 if vectors and len(vectors) > 0:
                     source_label = {

@@ -681,6 +681,11 @@ class HybridGate:
             "threshold": threshold,
             "gate_type": "bm25_cosine_hybrid",
             "anchor_id": anchor_id,
+            # T1 item E: per-candidate raw BM25, keyed by doc_id, aligned with the
+            # caller's own doc_ids/cosine_scores lists. Exposes what the gate
+            # already computed so future gate variants are an offline AUC
+            # question against logged data, not a rerun.
+            "per_candidate_bm25_raw": dict(bm25_scores),
         }
 
         return gate_signal, should_serve, diagnostics

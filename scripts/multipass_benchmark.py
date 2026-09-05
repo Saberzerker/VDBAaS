@@ -102,6 +102,8 @@ def main():
     parser.add_argument("--output-dir", default="benchmark/results")
     parser.add_argument("--tier2-percent", type=float, default=None,
                         help="Override Tier 2 size as a fraction of corpus (e.g. 0.0824 for K=250 on CAsT).")
+    parser.add_argument("--disable-beta", action="store_true",
+                        help="B5 ablation: force beta=1.0 in the eviction key (plain LRFU on doc_value alone).")
     args = parser.parse_args()
 
     # Patch gate BEFORE any other src imports
@@ -141,6 +143,15 @@ def main():
         cold_start=True,  # Pass 1 must start with empty T2 for reproducibility
     )
     bench.initialize_vdb_system()
+
+    if args.disable_beta:
+        # B5 ablation: set directly on the live StorageEngine rather than
+        # threading a new name through Config -- Config's __init__ only copies
+        # the attributes it already knows about, so a patch on the module-level
+        # config singleton (the --tier2-percent / --gate-threshold pattern
+        # above) would silently not reach a freshly constructed Config().
+        bench.local_vdb.storage.disable_beta = True
+        print("[B5-ABLATION] beta forced to 1.0 (plain LRFU on doc_value)")
 
     # ---- Load queries ONCE ----
     (query_ids, query_texts, query_embeddings,
@@ -249,6 +260,7 @@ def main():
             "tier2_percent": args.tier2_percent,
             "tier2_capacity": getattr(bench.local_vdb.storage, "dynamic_capacity", None),
             "variant": args.variant,
+            "disable_beta": args.disable_beta,
         }
         pass_summary["prefetch_params"] = getattr(bench.router, "_prefetch_params", None)
 

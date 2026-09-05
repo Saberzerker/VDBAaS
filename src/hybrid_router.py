@@ -708,7 +708,11 @@ cluster_id,
                         (same as reactive cache) since they're confirmed-relevant.
                         """
                         try:
+                            _sp_wait_start = time.time()
                             sp_ids, sp_scores, _ = future.result(timeout=5.0)
+                            with self._overhead_lock:
+                                self._overhead_shadow_probe_s += time.time() - _sp_wait_start
+                                self._overhead_shadow_probe_count += 1
                             if sp_scores:
                                 self._update_adaptive_threshold(float(sp_scores[0]))
                             if all_local_results and sp_ids:

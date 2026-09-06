@@ -424,6 +424,15 @@ class HybridRouter:
             query_vector, query_id, query_text
         )
 
+        # Per addendum item B: prediction outcome tracking, observation only.
+        # Order matters -- check for a match at this exact query_number BEFORE
+        # expiring, so a prediction whose horizon elapses on this very query
+        # is still eligible (matches restored pre-297daae semantics).
+        self.anchor_system.check_prediction_match(
+            query_vector, query_id, query_number=self.query_count
+        )
+        self.anchor_system.expire_predictions(self.query_count)
+
         # Per B0-B3 diagnostics: log anchor state every 10 queries for measurement
         if self.query_count % 10 == 0:
             self.anchor_system.log_anchor_diagnostics(self.query_count)
@@ -2033,6 +2042,7 @@ cluster_id,
             count=prediction_count,
             noise_scale=noise_scale,
             query_num=self.query_count,
+            query_id=query_id,
         )
 
         return anchor_id, predictions
@@ -2068,15 +2078,23 @@ cluster_id,
         # A2: timed separately -- runs in the background prefetch executor,
         # so it never touches result["latency_ms"], but it's real wall time
         # against the pass's total duration.
+        #
+        # Per addendum item A/B: predictions_to_fetch keeps the ORIGINAL index
+        # (position in the unfiltered `predictions` list, which is confidence-
+        # sorted by generate_predictions -- see anchor_system.py) alongside
+        # each vector. Some ranks get skipped here as already-resident, so the
+        # original index is NOT the same as this list's own position -- do not
+        # re-enumerate it below, or the logged "rank" silently becomes a
+        # post-filter compacted index instead of a true batch rank.
         _neighborhood_check_start = time.time()
-        predictions_to_fetch = []
+        predictions_to_fetch: List[Tuple[int, np.ndarray]] = []
         for i, pred_vec in enumerate(predictions):
             if self.local_vdb.exists_in_dynamic_neighborhood(
                 pred_vec, threshold=NEIGHBORHOOD_THRESHOLD_SEARCH_DEDUP
             ):
                 skipped += 1
             else:
-                predictions_to_fetch.append(pred_vec)
+                predictions_to_fetch.append((i, pred_vec))
         with self._overhead_lock:
             self._overhead_neighborhood_check_s += time.time() - _neighborhood_check_start
 
@@ -2090,6 +2108,13 @@ cluster_id,
         # Parallel cloud searches for prediction vectors
         all_doc_ids = []
         all_scores = []
+        # Per addendum item A: which (pred_idx, doc_idx) pair(s) produced each
+        # doc_id. A doc can come back from more than one prediction's cloud
+        # search -- log the FULL producing set, not just whichever prediction
+        # happened to complete first. as_completed() order is non-deterministic
+        # wall-clock order, not confidence rank; using it for attribution would
+        # reintroduce the same defect the batch-order dedup below has to avoid.
+        producers: Dict[str, List[List[int]]] = {}
         max_workers = 5 if phase == PrefetchPhase.COLD_START else (
             5 if phase == PrefetchPhase.WARMUP else 3
         )
@@ -2097,14 +2122,16 @@ cluster_id,
         _speculative_cloud_start = time.time()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_pred = {
-                executor.submit(self.cloud_vdb.search, pred_vec, 3): (i, pred_vec)
-                for i, pred_vec in enumerate(predictions_to_fetch)
+                executor.submit(self.cloud_vdb.search, pred_vec, 3): (orig_idx, pred_vec)
+                for orig_idx, pred_vec in predictions_to_fetch
             }
 
             for future in concurrent.futures.as_completed(future_to_pred, timeout=10.0):
                 pred_idx, pred_vec = future_to_pred[future]
                 try:
                     pred_ids, pred_scores, _ = future.result(timeout=2.0)
+                    for doc_idx, doc_id in enumerate(pred_ids):
+                        producers.setdefault(str(doc_id), []).append([pred_idx, doc_idx])
                     all_doc_ids.extend(pred_ids)
                     all_scores.extend(pred_scores)
                 except Exception as e:
@@ -2179,6 +2206,14 @@ cluster_id,
                                 "admission_type": "predictive",
                                 "anchor_id": anchor_id,
                                 "cloud_score": None,  # prefetch doesn't have per-doc score
+                                # Per addendum item A: full set of [pred_idx, doc_idx]
+                                # pairs that produced this doc_id. pred_idx is the
+                                # ORIGINAL batch rank (0 = highest confidence);
+                                # doc_idx is this doc's rank within that single
+                                # prediction's own top-3 cloud results.
+                                "producing_predictions": sorted(
+                                    producers.get(str(doc_id), [])
+                                ),
                             })
 
             except Exception as e:

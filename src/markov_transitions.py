@@ -299,12 +299,16 @@ class MarkovTransitionMatrix:
 
     def predict_next_vectors(
         self, current_anchor: int, top_k: int = TOP_K_PREDICTIONS
-    ) -> List[Tuple[np.ndarray, float]]:
+    ) -> List[Tuple[int, np.ndarray, float]]:
         """Predict top-k most likely next query vectors.
 
-        Returns list of (centroid_vector, probability) tuples.
+        Returns list of (anchor_id, centroid_vector, probability) tuples,
+        sorted by probability descending (inherited from predict_next_anchors).
         The centroid of the predicted anchor is the expected next query region.
         This is the prefetch target — fetch vectors near these centroids.
+
+        anchor_id is included (addendum item E1/A) so callers can log which
+        Markov target a prediction came from, not just its vector.
         """
         anchor_probs = self.predict_next_anchors(current_anchor, top_k)
 
@@ -312,7 +316,7 @@ class MarkovTransitionMatrix:
         with self.lock:
             for anchor_id, prob in anchor_probs:
                 if anchor_id in self._centroids:
-                    results.append((self._centroids[anchor_id].copy(), prob))
+                    results.append((anchor_id, self._centroids[anchor_id].copy(), prob))
 
         return results
 

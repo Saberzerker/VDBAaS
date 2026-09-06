@@ -49,14 +49,20 @@ import numpy as np
 from src.config import (
     ANCHOR_SIGNAL_SCALE,
     PREFETCH_K,
+    PREDICTION_SIMILARITY_THRESHOLD,
 )
 from src.markov_transitions import MarkovTransitionMatrix
 
 logger = logging.getLogger(__name__)
-# Per consensus: prediction horizon removed. Predictions are materialized
-# into T2 vectors; T2 admission/eviction handles the lifecycle. No need for
-# separate prediction tracking. Anchor reinforcement comes from absorption
-# (update_anchor) and broadcast signals, not prediction matching.
+# Restored per addendum item B (observation only — see register_prediction /
+# check_prediction_match / expire_predictions). 297daae removed this wholesale
+# ("Per consensus: prediction horizon removed") along with the reinforcement
+# wiring; reinforcement is NOT restored here, only measurement. Horizon value
+# is the MEASURED predictive hit-delay distribution (median 549, p75 1312,
+# p90 2878, 40.1% never hit), not the original hardcoded 3 -- a 3-query
+# horizon would have scored nearly every prediction a miss regardless of
+# whether it was ever actually confirmed.
+PREDICTION_HORIZON_QUERIES = 2878
 MIN_ANCHOR_ATTEMPTS = 20
 MEDIUM_ANCHOR_HIT_RATE = 0.10
 STRONG_ANCHOR_HIT_RATE = 0.25
@@ -155,6 +161,23 @@ class Anchor:
         return self.centroid
 
 
+@dataclass
+class PendingPrediction:
+    """Tracks a prediction until it matches or expires. Observation only —
+    see register_prediction / check_prediction_match / expire_predictions.
+    Restored from pre-297daae with two added fields (pred_idx, target_anchor_id)
+    needed to correlate a match/expiry back to its rank in the batch that
+    issued it (addendum item A) and its Markov target (addendum item E1)."""
+
+    id: int
+    vector: np.ndarray
+    anchor_id: int              # source anchor that issued this prediction
+    pred_idx: int                # rank within the batch (0 = highest confidence)
+    target_anchor_id: Optional[int]  # Markov target anchor, if any (None for noise fallback)
+    created_query_num: int
+    expiry_query_num: int
+
+
 class AnchorSystem:
     """
     Manages anchor graph with centroid+radius basins and query-count decay.
@@ -178,6 +201,19 @@ class AnchorSystem:
         self.anchor_counter = 0
         self.global_query_count = 0
         self.lock = threading.Lock()
+
+        # Restored per addendum item B (observation only, no reinforcement).
+        self.active_predictions: Dict[int, PendingPrediction] = {}
+        self.prediction_counter = 0
+        # Per addendum item B: instrumentation, not corpus-adaptive tuning.
+        # Overridden by configure_from_corpus_shape() same as before removal.
+        self._prediction_threshold = PREDICTION_SIMILARITY_THRESHOLD
+        # Per addendum items A/B/E1: prediction_event_log records one entry per
+        # generate_predictions() call (the ranked target-anchor list at issue
+        # time -- what E1 needs). prediction_match_log records one entry per
+        # match or expiry (what A/B need: did rank-0 win, and what was the delay).
+        self.prediction_event_log: List[Dict] = []
+        self.prediction_match_log: List[Dict] = []
 
         # P0 fix 3: seeded, instance-local RNG for prediction generation.
         # generate_predictions() previously called the global np.random,
@@ -379,6 +415,19 @@ class AnchorSystem:
         elif self._max_radius == _DEFAULT_MAX_RADIUS:
             logger.warning(
                 "[ANCHORS] No query-corpus distances for max_radius, using default"
+            )
+
+        # --- Prediction threshold from query-T1 similarity distribution ---
+        # Restored per addendum item B (was removed by 297daae alongside the
+        # match-tracking code it calibrates).
+        if query_corpus_distances is not None and len(query_corpus_distances) > 0:
+            q_corpus_sim = 1.0 - query_corpus_distances
+            pred_threshold = float(np.percentile(q_corpus_sim, 25))
+            pred_threshold = max(0.70, min(pred_threshold, 0.95))
+            self._prediction_threshold = pred_threshold
+            logger.info(
+                f"[ANCHORS] Prediction threshold set to {pred_threshold:.4f} "
+                f"(p25 of query-T1 sim, was {PREDICTION_SIMILARITY_THRESHOLD})"
             )
 
     # ═══════════════════════════════════════════════════════════
@@ -592,6 +641,7 @@ class AnchorSystem:
         count: int = PREFETCH_K,
         noise_scale: float = 0.15,
         query_num: int = 0,
+        query_id: Optional[str] = None,
     ) -> List[np.ndarray]:
         """Generate predictions using first-order Markov from current anchor.
 
@@ -653,6 +703,8 @@ class AnchorSystem:
                 # raw centroid. Per V3 data: trajectory gave 0.627 nDCG vs
                 # centroid-only 0.572.
                 predictions = []
+                target_ids: List[Optional[int]] = []
+                target_probs: List[Optional[float]] = []
                 for target_id, prob in sorted_targets[:count]:
                     if target_id in self.anchors:
                         target_centroid = self.anchors[target_id].centroid
@@ -660,6 +712,8 @@ class AnchorSystem:
                             anchor_vec, target_centroid, momentum=0.9,
                         )
                         predictions.append(pred_vec)
+                        target_ids.append(target_id)
+                        target_probs.append(prob)
 
                 if predictions:
                     logger.info(
@@ -669,25 +723,43 @@ class AnchorSystem:
                         f"top_target=#{sorted_targets[0][0]}"
                     )
                     anchor.predictions = predictions
+                    self._finalize_predictions(
+                        anchor_id, predictions, target_ids, target_probs,
+                        query_id, query_num, "markov_trajectory",
+                    )
                     return predictions
 
         # ─── Fallback: single-anchor Markov ───
         # Used when no other anchors exist (query 1) or no transitions yet
         markov_preds = self.markov.predict_next_vectors(anchor_id, top_k=count)
         if markov_preds:
-            predictions = [centroid for centroid, prob in markov_preds]
+            predictions = [centroid for _tid, centroid, prob in markov_preds]
+            target_ids = [tid for tid, _c, _p in markov_preds]
+            target_probs = [prob for _t, _c, prob in markov_preds]
             # Pad with centroid-interpolated if fewer than count
+            top_target_id = markov_preds[0][0]
             while len(predictions) < count:
-                top_target = markov_preds[0][0]
+                top_target = markov_preds[0][1]
                 alpha = self._rng.uniform(0.3, 0.7)
                 interp = alpha * top_target + (1 - alpha) * anchor_vec
                 norm = np.linalg.norm(interp)
                 if norm > 0:
                     interp = interp / norm
                 predictions.append(interp)
+                # Padded entries interpolate toward the top target but aren't
+                # themselves a Markov prediction of it -- no probability.
+                target_ids.append(top_target_id)
+                target_probs.append(None)
 
-            anchor.predictions = predictions[:count]
-            return predictions[:count]
+            predictions = predictions[:count]
+            target_ids = target_ids[:count]
+            target_probs = target_probs[:count]
+            anchor.predictions = predictions
+            self._finalize_predictions(
+                anchor_id, predictions, target_ids, target_probs,
+                query_id, query_num, "markov_fallback",
+            )
+            return predictions
 
         # ─── Last resort: centroid-guided noise ───
         # Only reached when query 1 has no Markov transitions at all
@@ -725,7 +797,177 @@ class AnchorSystem:
             logger.debug(f"[PREDICTIONS] Generated {count} random walk predictions")
 
         anchor.predictions = predictions
+        # No Markov target here -- pure noise/interpolation, not a graph edge.
+        self._finalize_predictions(
+            anchor_id, predictions, [None] * len(predictions), [None] * len(predictions),
+            query_id, query_num, "noise_fallback",
+        )
         return predictions
+
+    def _finalize_predictions(
+        self,
+        anchor_id: int,
+        predictions: List[np.ndarray],
+        target_ids: List[Optional[int]],
+        target_probs: List[Optional[float]],
+        query_id: Optional[str],
+        query_num: int,
+        path: str,
+    ) -> None:
+        """Log the prediction event (addendum item E1: ranked target-anchor
+        list at issue time) and register each prediction for match/expire
+        tracking (addendum item B, observation only). Called once per
+        generate_predictions() invocation, right before it returns.
+
+        pred_idx == index into `predictions`/`target_ids` == the ORIGINAL,
+        unfiltered batch rank (0 = highest confidence). This is what
+        hybrid_router._prefetch() must key off of -- its own
+        predictions_to_fetch filtering happens downstream of this call and
+        must not renumber ranks (see addendum item A's dedup-attribution
+        note).
+        """
+        self.prediction_event_log.append({
+            "query_id": query_id,
+            "turn": query_num,
+            "source_anchor_id": anchor_id,
+            "path": path,
+            "target_anchor_ids": list(target_ids),
+            "target_probs": [None if p is None else float(p) for p in target_probs],
+        })
+        for pred_idx, (pred_vec, target_id) in enumerate(zip(predictions, target_ids)):
+            self.register_prediction(
+                prediction_vector=pred_vec,
+                anchor_id=anchor_id,
+                created_query_num=query_num,
+                pred_idx=pred_idx,
+                target_anchor_id=target_id,
+            )
+
+    def register_prediction(
+        self,
+        prediction_vector: np.ndarray,
+        anchor_id: int,
+        created_query_num: int,
+        pred_idx: int = 0,
+        target_anchor_id: Optional[int] = None,
+        horizon_queries: int = PREDICTION_HORIZON_QUERIES,
+    ) -> int:
+        """Register prediction for future matching. Thread-safe via self.lock.
+
+        Restored per addendum item B, observation only -- no reinforcement
+        is wired to this. Extended vs. the pre-297daae version with
+        pred_idx/target_anchor_id (addendum items A/E1), needed to correlate
+        a later match or expiry back to its rank and Markov target.
+        """
+        with self.lock:
+            pred_id = self.prediction_counter
+            self.prediction_counter += 1
+
+            self.active_predictions[pred_id] = PendingPrediction(
+                id=pred_id,
+                vector=prediction_vector.copy(),
+                anchor_id=anchor_id,
+                pred_idx=pred_idx,
+                target_anchor_id=target_anchor_id,
+                created_query_num=created_query_num,
+                expiry_query_num=created_query_num + horizon_queries,
+            )
+
+        logger.debug(
+            f"[PREDICTIONS] Registered prediction #{pred_id} (rank {pred_idx}) "
+            f"from Anchor #{anchor_id} -> target #{target_anchor_id}"
+        )
+        return pred_id
+
+    # ═══════════════════════════════════════════════════════════
+    # PREDICTION MATCHING (observation only -- addendum item B)
+    # ═══════════════════════════════════════════════════════════
+
+    def check_prediction_match(
+        self,
+        query_vector: np.ndarray,
+        query_id: str,
+        query_number: Optional[int] = None,
+    ) -> Optional[Tuple[int, int, float]]:
+        """Check if query matches any active predictions. Thread-safe via self.lock.
+
+        Restored per addendum item B, observation only: logs the match to
+        prediction_match_log and returns it, but does NOT call
+        strengthen_anchor. Reinforcement is a separate, later commit with its
+        own arm, per addendum -- bundling it here would make it impossible to
+        attribute a subsequent nDCG change to measurement vs. reinforcement.
+        """
+        with self.lock:
+            if not self.active_predictions:
+                return None
+
+            pred_ids = list(self.active_predictions.keys())
+            vectors = np.stack([self.active_predictions[pid].vector for pid in pred_ids])
+            qv = np.asarray(query_vector, dtype=vectors.dtype)
+            q_norm = np.linalg.norm(qv)
+            if q_norm > 1e-10:
+                qv = qv / q_norm
+            v_norms = np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-10)
+            sims = (vectors / v_norms) @ qv
+
+            best_local = int(np.argmax(sims))
+            best_similarity = float(sims[best_local])
+            best_pred_id = pred_ids[best_local]
+
+            if best_similarity >= self._prediction_threshold:
+                pending = self.active_predictions[best_pred_id]
+                delay = (
+                    query_number - pending.created_query_num
+                    if query_number is not None else None
+                )
+                self.prediction_match_log.append({
+                    "pred_id": best_pred_id,
+                    "outcome": "matched",
+                    "anchor_id": pending.anchor_id,
+                    "pred_idx": pending.pred_idx,
+                    "target_anchor_id": pending.target_anchor_id,
+                    "created_query_num": pending.created_query_num,
+                    "matched_query_num": query_number,
+                    "matched_query_id": query_id,
+                    "delay_queries": delay,
+                    "similarity": best_similarity,
+                })
+                del self.active_predictions[best_pred_id]
+                logger.info(
+                    f"[MATCH] Query matched prediction #{best_pred_id} "
+                    f"(rank {pending.pred_idx}) from Anchor #{pending.anchor_id} "
+                    f"(sim={best_similarity:.3f})"
+                )
+                return best_pred_id, pending.anchor_id, best_similarity
+
+        return None
+
+    def expire_predictions(self, current_query_num: int) -> List[int]:
+        """Expire predictions past their validity horizon without a match.
+
+        Restored per addendum item B, observation only: logs each expiry to
+        prediction_match_log as outcome="expired" (never confirmed). Does NOT
+        weaken the source anchor.
+        """
+        expired_ids: List[int] = []
+        with self.lock:
+            for pred_id, pending in list(self.active_predictions.items()):
+                if pending.expiry_query_num < current_query_num:
+                    self.prediction_match_log.append({
+                        "pred_id": pred_id,
+                        "outcome": "expired",
+                        "anchor_id": pending.anchor_id,
+                        "pred_idx": pending.pred_idx,
+                        "target_anchor_id": pending.target_anchor_id,
+                        "created_query_num": pending.created_query_num,
+                        "matched_query_num": None,
+                        "matched_query_id": None,
+                        "delay_queries": None,
+                        "similarity": None,
+                    })
+                    del self.active_predictions[pred_id]
+                    expired_ids.append(pred_id)
+        return expired_ids
 
     def generate_trajectory_prediction(
         self, query_vector: np.ndarray, target_vector: np.ndarray, momentum: float = 0.9

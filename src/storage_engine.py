@@ -25,7 +25,7 @@ import time
 import threading
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
-from collections import defaultdict
+from collections import defaultdict, deque
 import logging
 
 from src.config import (
@@ -191,6 +191,13 @@ class StorageEngine:
             "evict_count_hist": {},
             "compaction_count": 0,
         }
+        # Per addendum item D (2nd small one): per-eviction victim doc_id log.
+        # Aggregates-only telemetry above can't answer "which doc, evicted at
+        # which query" -- that's why F6 (eviction-vs-prefetch interaction) came
+        # back NOT COMPUTABLE. Ring buffer, not since-last-read: unlike
+        # beta_samples this isn't reset by get_eviction_telemetry(), since a
+        # cross-pass F6 analysis needs the full run, not just the latest read.
+        self._eviction_victim_log: deque = deque(maxlen=200000)
 
         # âœ… OPTIMIZATION 3: INT8 Quantization
         self.use_quantization = getattr(config, "USE_QUANTIZATION", False)
@@ -730,6 +737,15 @@ class StorageEngine:
                 vw = self.dynamic_metadata.get(evict_id, {}).get("weight", 1.0)
                 self.eviction_telemetry["victim_weight_sum"] += float(vw)
                 self.eviction_telemetry["victim_weight_n"] += 1
+                victim_meta = self.dynamic_metadata.get(evict_id, {})
+                self._eviction_victim_log.append({
+                    "query_num": getattr(self, "query_num", None),
+                    "doc_id": evict_id,
+                    "eviction_mode": self.eviction_mode,
+                    "anchor_id": victim_meta.get("anchor_id"),
+                    "source": victim_meta.get("source"),
+                    "weight": float(vw),
+                })
                 self.delete_dynamic(evict_id)
                 evict_count += 1
 
@@ -1313,6 +1329,14 @@ class StorageEngine:
                     return cached
 
             return None
+
+    def get_eviction_victim_log(self) -> List[Dict]:
+        """Per-eviction victim records (addendum item D). Unlike
+        get_eviction_telemetry(), this is not reset on read -- it's the full
+        ring buffer for the run, meant to be dumped once at the end of a pass.
+        """
+        with self.lock:
+            return list(self._eviction_victim_log)
 
     def get_eviction_telemetry(self) -> Dict:
         """Eviction counters plus the occupancy invariant (0.5).

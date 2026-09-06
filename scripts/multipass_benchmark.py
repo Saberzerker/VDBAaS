@@ -347,6 +347,10 @@ def main():
         admission_log_path = audit_dir / f"pass{pass_num}_admission_log.json"
         reuse_log_path = audit_dir / f"pass{pass_num}_reuse_log.json"
         per_query_path = audit_dir / f"pass{pass_num}_per_query.json"
+        # Per addendum items A/B/E1/D: newly restored/instrumented logs.
+        prediction_events_path = audit_dir / f"pass{pass_num}_prediction_events.json"
+        prediction_matches_path = audit_dir / f"pass{pass_num}_prediction_matches.json"
+        eviction_victims_path = audit_dir / f"pass{pass_num}_eviction_victims.json"
         try:
             with open(admission_log_path, "w") as f:
                 json.dump(router.prefetch_admission_log, f, indent=2)
@@ -358,6 +362,22 @@ def main():
             print(f"  Reuse log:     {len(router.reuse_log)} entries -> {reuse_log_path}")
         except Exception as e:
             print(f"  [WARN] Failed to dump audit logs: {e}")
+
+        try:
+            prediction_events = list(getattr(router.anchor_system, "prediction_event_log", []))
+            prediction_matches = list(getattr(router.anchor_system, "prediction_match_log", []))
+            eviction_victims = bench.local_vdb.storage.get_eviction_victim_log()
+            with open(prediction_events_path, "w") as f:
+                json.dump(prediction_events, f, indent=2)
+            with open(prediction_matches_path, "w") as f:
+                json.dump(prediction_matches, f, indent=2)
+            with open(eviction_victims_path, "w") as f:
+                json.dump(eviction_victims, f, indent=2)
+            print(f"  Prediction events:  {len(prediction_events)} entries -> {prediction_events_path}")
+            print(f"  Prediction matches: {len(prediction_matches)} entries -> {prediction_matches_path}")
+            print(f"  Eviction victims:   {len(eviction_victims)} entries -> {eviction_victims_path}")
+        except Exception as e:
+            print(f"  [WARN] Failed to dump instrumentation logs: {e}")
 
         print(f"\n--- PASS {pass_num} RESULTS ---")
         print(f"  nDCG@5:      {retrieval['nDCG@5']:.4f}")

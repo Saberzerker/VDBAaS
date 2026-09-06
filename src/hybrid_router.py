@@ -1011,7 +1011,7 @@ cluster_id,
                     ws_scores = [float(s) for s in ws_cloud_scores[:3]]
                     ws_ids = [str(cid) for cid in ws_cloud_ids[:3]]
                     cache_diag = self._cache_neighborhood_to_tier2(
-                        cache_ids[:3], cache_scores[:3],
+                        ws_ids, ws_scores,
                         query_vector, cluster_id,
                         bypass_neighborhood=True,  # Per Bug 5: reactive cache bypasses neighborhood
                         source_anchor_id=None,  # Warm-seed runs before anchor matching — no anchor yet

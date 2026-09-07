@@ -205,6 +205,22 @@ class AnchorSystem:
         # Restored per addendum item B (observation only, no reinforcement).
         self.active_predictions: Dict[int, PendingPrediction] = {}
         self.prediction_counter = 0
+        # Append-only growable buffer backing check_prediction_match. Rows are
+        # NEVER physically removed on match/expiry, only flagged dead -- a
+        # 2878-query horizon at ~10 predictions/query pushes active count into
+        # the tens of thousands, and rebuilding a fresh np.stack() over that
+        # on every single query (the first version of this code did) OOM'd a
+        # live instrumented run. This makes match/expiry an O(1) flag flip and
+        # the per-query check one BLAS matmul over a view, not a fresh copy;
+        # total memory is bounded by predictions EVER issued in the run
+        # (~54k max over a 3-pass QReCC run, ~166MB at dim=768 float32), which
+        # is fine -- the previous approach's problem was doing that allocation
+        # on every query, not the eventual total size.
+        self._pred_matrix: Optional[np.ndarray] = None
+        self._pred_alive: Optional[np.ndarray] = None
+        self._pred_count = 0
+        self._pred_row_to_id: List[int] = []
+        self._pred_id_to_row: Dict[int, int] = {}
         # Per addendum item B: instrumentation, not corpus-adaptive tuning.
         # Overridden by configure_from_corpus_shape() same as before removal.
         self._prediction_threshold = PREDICTION_SIMILARITY_THRESHOLD
@@ -863,9 +879,33 @@ class AnchorSystem:
             pred_id = self.prediction_counter
             self.prediction_counter += 1
 
+            v = np.asarray(prediction_vector, dtype=np.float32)
+            norm = np.linalg.norm(v)
+            if norm > 1e-10:
+                v = v / norm
+
+            if self._pred_matrix is None:
+                self._pred_matrix = np.zeros((1024, v.shape[0]), dtype=np.float32)
+                self._pred_alive = np.zeros(1024, dtype=bool)
+            if self._pred_count >= self._pred_matrix.shape[0]:
+                new_cap = self._pred_matrix.shape[0] * 2
+                grown = np.zeros((new_cap, self._pred_matrix.shape[1]), dtype=np.float32)
+                grown[: self._pred_count] = self._pred_matrix[: self._pred_count]
+                self._pred_matrix = grown
+                grown_alive = np.zeros(new_cap, dtype=bool)
+                grown_alive[: self._pred_count] = self._pred_alive[: self._pred_count]
+                self._pred_alive = grown_alive
+
+            row = self._pred_count
+            self._pred_count += 1
+            self._pred_matrix[row] = v
+            self._pred_alive[row] = True
+            self._pred_row_to_id.append(pred_id)
+            self._pred_id_to_row[pred_id] = row
+
             self.active_predictions[pred_id] = PendingPrediction(
                 id=pred_id,
-                vector=prediction_vector.copy(),
+                vector=v,
                 anchor_id=anchor_id,
                 pred_idx=pred_idx,
                 target_anchor_id=target_anchor_id,
@@ -898,23 +938,28 @@ class AnchorSystem:
         attribute a subsequent nDCG change to measurement vs. reinforcement.
         """
         with self.lock:
-            if not self.active_predictions:
+            if self._pred_count == 0 or not self.active_predictions:
                 return None
 
-            pred_ids = list(self.active_predictions.keys())
-            vectors = np.stack([self.active_predictions[pid].vector for pid in pred_ids])
-            qv = np.asarray(query_vector, dtype=vectors.dtype)
+            qv = np.asarray(query_vector, dtype=np.float32)
             q_norm = np.linalg.norm(qv)
             if q_norm > 1e-10:
                 qv = qv / q_norm
-            v_norms = np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-10)
-            sims = (vectors / v_norms) @ qv
 
-            best_local = int(np.argmax(sims))
-            best_similarity = float(sims[best_local])
-            best_pred_id = pred_ids[best_local]
+            # View + matmul over rows ever registered (dead rows included),
+            # not a fresh copy of just the active ones -- see __init__ note.
+            # Dead rows are zeroed on removal (both here and in
+            # expire_predictions), so masking via np.where is just belt-and-
+            # suspenders against stale data; it's the zeroing that actually
+            # keeps a removed row from being re-matched.
+            sims = self._pred_matrix[: self._pred_count] @ qv
+            sims = np.where(self._pred_alive[: self._pred_count], sims, -2.0)
 
-            if best_similarity >= self._prediction_threshold:
+            best_row = int(np.argmax(sims))
+            best_similarity = float(sims[best_row])
+            best_pred_id = self._pred_row_to_id[best_row]
+
+            if best_similarity >= self._prediction_threshold and best_pred_id in self.active_predictions:
                 pending = self.active_predictions[best_pred_id]
                 delay = (
                     query_number - pending.created_query_num
@@ -933,6 +978,7 @@ class AnchorSystem:
                     "similarity": best_similarity,
                 })
                 del self.active_predictions[best_pred_id]
+                self._kill_row(best_pred_id)
                 logger.info(
                     f"[MATCH] Query matched prediction #{best_pred_id} "
                     f"(rank {pending.pred_idx}) from Anchor #{pending.anchor_id} "
@@ -941,6 +987,19 @@ class AnchorSystem:
                 return best_pred_id, pending.anchor_id, best_similarity
 
         return None
+
+    def _kill_row(self, pred_id: int) -> None:
+        """Zero out and flag dead the matrix row for a removed prediction.
+
+        Caller must hold self.lock. Zeroing (not just flagging) matters: a
+        stale, still-normalized vector left in place would otherwise still
+        score a real cosine similarity against future queries and could be
+        re-matched after removal.
+        """
+        row = self._pred_id_to_row.get(pred_id)
+        if row is not None and self._pred_matrix is not None:
+            self._pred_matrix[row] = 0.0
+            self._pred_alive[row] = False
 
     def expire_predictions(self, current_query_num: int) -> List[int]:
         """Expire predictions past their validity horizon without a match.
@@ -966,6 +1025,7 @@ class AnchorSystem:
                         "similarity": None,
                     })
                     del self.active_predictions[pred_id]
+                    self._kill_row(pred_id)
                     expired_ids.append(pred_id)
         return expired_ids
 

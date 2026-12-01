@@ -22,6 +22,7 @@ import argparse
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Tuple
+from urllib.parse import urlparse
 import numpy as np
 from tqdm import tqdm
 
@@ -53,6 +54,16 @@ from benchmark.workload_utils import (
     derive_local_data_dirs,
     resolve_workload_dir,
 )
+
+
+def _effective_gate_threshold(fallback_config) -> Optional[float]:
+    """The threshold the gate actually served with, for run provenance."""
+    try:
+        from src.reranker import get_hybrid_gate
+
+        return float(get_hybrid_gate().adaptive_threshold.threshold)
+    except Exception:
+        return getattr(fallback_config, "GATE_INITIAL_THRESHOLD", None)
 
 
 class HybridVDBBenchmark:
@@ -194,6 +205,19 @@ class HybridVDBBenchmark:
         except Exception:
             return None
 
+    def _git_state(self) -> dict:
+        """Branch and dirty flag. A SHA alone is misleading with uncommitted edits."""
+        def _run(*a):
+            try:
+                return subprocess.check_output(a, cwd=PROJECT_ROOT, text=True).strip()
+            except Exception:
+                return None
+
+        return {
+            "git_branch": _run("git", "rev-parse", "--abbrev-ref", "HEAD"),
+            "git_dirty": bool(_run("git", "status", "--porcelain")),
+        }
+
     def _resolve_output_dir(self) -> Path:
         """Resolve the benchmark output directory for the active workload/variant."""
         # Per P2: allow sweep runner to override output name directly
@@ -217,6 +241,8 @@ class HybridVDBBenchmark:
 
         # Create middleware config
         config = Config()
+        # Kept on self so run_manifest can record the *effective* settings later.
+        self.config = config
 
         # Per §22.6: Compute tier capacities from corpus size using percentage-based sizing.
         # Tier 1 = 1% of corpus, Tier 2 = 5% of corpus.
@@ -1207,19 +1233,31 @@ class HybridVDBBenchmark:
 
         run_manifest = {
             "git_sha": self.git_sha,
+            **self._git_state(),
             "variant": self.variant,
             "mode": self.test_mode,
             "manifest_file": str(Path(self.manifest_file).resolve())
             if self.manifest_file
             else None,
             "collection_name": self.collection_name,
+            # Cluster identity: collection_name alone is ambiguous across clusters.
+            "cloud_host": urlparse(self.config.CLOUD_URL).hostname
+            if getattr(self.config, "CLOUD_URL", None)
+            else None,
             "permanent_dir": str(self.permanent_dir) if self.permanent_dir else None,
             "dynamic_dir": str(self.dynamic_dir) if self.dynamic_dir else None,
             "embedding_model": benchmark_config.EMBEDDING_MODEL,
-            "tier1_size": benchmark_config.TIER1_SIZE,
-            "tier2_capacity": benchmark_config.TIER2_CAPACITY,
+            # Effective capacities, not the static defaults: these are derived from
+            # corpus_count at init and the benchmark_config constants go stale.
+            "tier1_size": self.config.PERMANENT_LAYER_CAPACITY,
+            "tier2_capacity": self.config.DYNAMIC_LAYER_CAPACITY,
             "tier1_percent": benchmark_config.TIER1_PERCENT,
             "tier2_percent": benchmark_config.TIER2_PERCENT,
+            # Read the live gate, not self.config: --gate-threshold patches the
+            # HybridGate singleton and the src.config module, but each benchmark
+            # builds a fresh Config() that still carries the 0.90 default.
+            "gate_threshold": _effective_gate_threshold(self.config),
+            "cold_start": bool(self.cold_start),
             "top_k": self.top_k,
             "timestamp": time.time(),
         }

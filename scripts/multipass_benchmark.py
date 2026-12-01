@@ -37,6 +37,7 @@ if os.environ.get("PYTHONHASHSEED") != "0":
 
 import argparse
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -45,6 +46,20 @@ import numpy as np
 # Add project root to path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def _git_provenance() -> dict:
+    """Best-effort git SHA/branch/dirty flag, same fields as benchmark.py's manifest."""
+    def _run(*a):
+        try:
+            return subprocess.check_output(a, cwd=PROJECT_ROOT, text=True).strip()
+        except Exception:
+            return None
+    return {
+        "git_sha": _run("git", "rev-parse", "HEAD"),
+        "git_branch": _run("git", "rev-parse", "--abbrev-ref", "HEAD"),
+        "git_dirty": bool(_run("git", "status", "--porcelain")),
+    }
 
 # Patch config BEFORE importing src modules
 import src.config as cfg_module
@@ -330,6 +345,7 @@ def main():
             "disable_beta": args.disable_beta,
             "eviction_mode": getattr(bench.local_vdb.storage, "eviction_mode", "anchor"),
             "eviction_rng_seed": getattr(bench.local_vdb.storage, "_eviction_rng_seed", None),
+            **_git_provenance(),
         }
         pass_summary["prefetch_params"] = getattr(bench.router, "_prefetch_params", None)
 

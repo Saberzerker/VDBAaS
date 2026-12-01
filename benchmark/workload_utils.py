@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 
@@ -21,6 +22,9 @@ def _workload_relative_parts(workload_dir: Path) -> tuple[str, ...]:
 
 
 def derive_collection_name(workload_dir: Path, prefix: str = "hybrid_vdb") -> str:
+    env_collection = os.getenv("QDRANT_COLLECTION")
+    if env_collection:
+        return env_collection
     parts = _workload_relative_parts(workload_dir)
     slug = "_".join(part.lower().replace("-", "_") for part in parts)
     return f"{prefix}_{slug}" if slug else prefix

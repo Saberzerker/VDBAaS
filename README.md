@@ -132,6 +132,11 @@ git archive --format=tar.gz -o vdbaas-submission.tar.gz HEAD -- \
 
 This creates a clean submission with only the core code, documentation, and one reference benchmark result.
 
+## Branches
+
+- **`main`** — All CLEF 2026 work (system, benchmarks, submission materials).
+- **`main-2`** — Changes from the ODI submission (ODI paper draft, NeurIPS-style figures and LaTeX, related benchmark/script updates). Branched from the work-in-progress anchor-decay and eviction fixes.
+
 ## License
 
 See LICENSE file for details.

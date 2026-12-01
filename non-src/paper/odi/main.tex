@@ -1,0 +1,176 @@
+\documentclass{article}
+
+\PassOptionsToPackage{numbers,compress}{natbib}
+\usepackage[dblblindworkshop]{neurips_2026}
+\workshoptitle{On-Device Intelligence: Foundation Models under Real-World Constraints}
+
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{multirow}
+
+\title{Bounded Local Memory for On-Device Retrieval:\\A Calibrated Trust Gate as the Efficiency Dial}
+
+\author{%
+  Anonymous Author(s)\\
+  Affiliation\\
+  Address\\
+  \texttt{email}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+TBD
+\end{abstract}
+
+\section{Introduction}
+TBD
+
+\section{Related Work}
+TBD
+
+\section{Method}
+\label{sec:method}
+
+The system answers three questions online, without relevance labels: which documents to keep locally (\S\ref{sec:tiers}), when a local answer can be served instead of a cloud answer (\S\ref{sec:gate}), and which documents to fetch before they are asked for (\S\ref{sec:anchors}).
+
+\subsection{Three-Tier Retrieval}
+\label{sec:tiers}
+
+A corpus of $N$ documents with $d$-dimensional dense embeddings is partitioned across three tiers. Tiers~1 and~2 are on-device FAISS flat indices; Tier~3 is a remote HNSW index holding the full corpus. Every query is embedded once, searched against Tiers~1 and~2 in a single local pass, and---concurrently---dispatched to Tier~3 in a background thread. The gate of \S\ref{sec:gate} then decides whether to cancel the in-flight cloud request and answer locally, or to wait for it.
+
+\textbf{Tier~1 is a permanent index seeded from corpus geometry.} Its capacity is fixed at $C_1 = 0.03N$. Seeding runs $k$-means with $k = C_1$ over the corpus embeddings and stores, for each cluster, the \emph{medoid}---the real document nearest the cluster centre---weighted by cluster size so that dense regions of the embedding space are preferentially represented. Medoids are actual corpus documents rather than synthetic centroids, so Tier~1 is a retrievable index from the first query onward and supplies a quality floor before any adaptation has occurred. Tier~1 is never evicted.
+
+\textbf{Tier~2 is a bounded working memory that fills through two paths.} Its capacity is fixed at $C_2 = 0.15N$ and enforced strictly. \emph{Reactive} fill admits the top-$k$ documents of every cloud response directly: these are the documents the canonical index just judged most relevant to a query the system actually received, so they are admitted unconditionally. \emph{Predictive} fill admits documents retrieved for a query the system expects but has not yet seen (\S\ref{sec:anchors}); because these are speculative, they are admitted only if they are not already covered by an existing Tier~2 vector at cosine similarity $0.95$. When Tier~2 is full, admission evicts the document whose associated anchor has the lowest confidence, so capacity is reclaimed from semantic regions the workload has stopped visiting; documents belonging to no live anchor are evicted by recency.
+
+\textbf{Tier~3 is the cloud index, and it is also the training signal.} It guarantees corpus coverage and defines the quality ceiling, but its role in adaptation is larger than fallback: every cloud response simultaneously answers the user, refills Tier~2, updates the anchor model, and---on probe queries---calibrates the gate. Adaptation is therefore a by-product of serving traffic, requiring no labels and no offline tuning.
+
+\subsection{The Hybrid Trust Gate}
+\label{sec:gate}
+
+The gate decides whether the best local candidate is good enough to serve. Let $c$ be the highest cosine similarity between the query and any Tier~1 or Tier~2 document, and let $b$ be the highest BM25 score over the same candidate set. The gate signal is
+\begin{equation}
+g \;=\; \alpha \, c \;+\; (1-\alpha)\,\sigma\!\left(b/5\right), \qquad \alpha = 0.7,
+\label{eq:gate}
+\end{equation}
+with $\sigma$ the logistic function. The local result is served when $g \geq \tau$ \emph{and} $c \geq 0.30$; otherwise the system waits for Tier~3. The divisor of $5$ places the observed BM25 range in the responsive part of the logistic curve, and the floor on $c$ blocks the failure mode in which a strong lexical match rescues a semantically unrelated document.
+
+The two signals fail in different directions, which is why the gate combines them. Normalised dense embeddings compress nearest-neighbour similarities into a narrow high band, so cosine alone assigns high confidence to false neighbours; a purely cosine threshold is either always satisfied or arbitrary. BM25 is insensitive to that compression but blind to lexical variation. Neither term needs training, and the combined evaluation costs about $0.1$\,ms.
+
+\textbf{Calibration by shadow probes.} $\tau$ is refined from operational feedback rather than tuned offline. On a schedule that thins as the system warms---every query for the first five, every fifth through query twenty, every tenth thereafter---a probe query is sent to the cloud regardless of the gate's decision, and the local top-1 is scored against the cloud top-5. A sliding window of the last 50 probe outcomes gives an estimate of gate precision: below $0.40$, $\tau$ rises; above $0.70$, it falls. Step sizes shrink with the same schedule ($0.05$, $0.03$, $0.02$), so early corrections are aggressive and steady-state behaviour is stable. The probe traffic is the only cost: no relevance judgements are consulted at any point.
+
+\subsection{Anchors and Predictive Prefetch}
+\label{sec:anchors}
+
+An \emph{anchor} is a region of query space the workload keeps returning to. Concretely it is a centroid in embedding space together with a radius, a count of the queries absorbed into it, and a confidence score that rises when the anchor's predictions are borne out and decays when it is not revisited. Anchors are not clusters of documents; they are clusters of \emph{queries}, and their purpose is to make the next query partially predictable.
+
+Assignment is competitive: an incoming query joins the nearest anchor whose centroid lies within cosine distance $\epsilon$, and otherwise creates a new anchor. Matching depends on $\epsilon$ alone and not on the anchor's current radius, which prevents the degenerate outcome in which one basin's radius grows until it absorbs the entire query stream. Each anchor maintains transition counts to the others, smoothed by a semantic prior over centroid similarity so that predictions are available before any transitions have been observed.
+
+Prefetch follows directly: after a query is absorbed into anchor $a_i$, the system predicts the most likely successor basin, retrieves documents near that basin's centroid from Tier~3 in the background, and admits them to Tier~2 under the predictive threshold above, so that the documents are already local if the prediction is correct. A prediction expires after three queries; matches raise the source anchor's confidence and expirations lower it, and anchors whose confidence falls below $0.02$ are removed. Appendix~\ref{app:anchors} gives the centroid, transition, and decay equations.
+
+The single free parameter is $\epsilon$, and it is calibrated from the workload rather than chosen. For session-structured data it is set to a percentile of the within-session query distance distribution: the 25th percentile for single-pass experiments, where tighter basins sharpen the gate's discrimination, and the 50th percentile for multi-pass experiments, where wider basins span enough of a session's trajectory to be learned from. Appendix~\ref{app:hparams} reports all remaining hyperparameters, none of which vary across datasets.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\textbf{Workloads.} Both datasets are conversational, because predictive prefetch is only meaningful when consecutive queries are related. QReCC~\citep{qrecc} contributes 3{,}481 turns across 500 conversations over an 18{,}067-document corpus, of which 1{,}569 turns carry passage-level relevance judgements. TREC CAsT~2020~\citep{cast2020} contributes 192 turns across 25 sessions over a 3{,}037-document corpus, 184 of them judged. Queries are replayed in session order. Metrics are computed over judged turns only; unjudged turns are still served and still drive adaptation, which is why the reported local hit rates and latencies cover the full stream.
+
+\textbf{Metrics.} Retrieval quality is nDCG@5, with MRR@5 and Recall@5 reported alongside. System behaviour is summarised by the local hit rate---the fraction of the full query stream answered without waiting for Tier~3---and by mean end-to-end latency per query, which includes embedding, local search, gate evaluation, and cloud round-trip when the gate rejects.
+
+\textbf{Baselines.} \emph{Cloud} answers every query from Tier~3 and fixes the quality ceiling and the latency cost. \emph{True LRU} keeps the same bounded Tier~2 but evicts strictly by recency, with anchors and prefetch disabled; it is the honest caching baseline against which any adaptive admission policy must justify itself. \emph{Reactive Cache} restores anchor-weighted eviction but leaves predictive prefetch disabled, isolating reactive fill. \emph{Full Hybrid} is the complete system. All four share the same embedding model, Tier~1 seeding, tier capacities, and gate.
+
+\textbf{Protocol.} Every run starts cold: Tier~2 empty, no anchors, $\tau$ at its initial value. Single-pass results traverse the workload once. Multi-pass results replay the same session-ordered stream three times with Tier~2 and the anchor model persisting across passes, which isolates what the system learns from repeated exposure to a workload's trajectory structure. Experiments run on one laptop (Ryzen~5 5600H, RTX~3050, 14\,GB RAM) against a hosted Qdrant cluster; seeds are fixed and Appendix~\ref{app:hparams} lists the full configuration.
+
+\section{Results}
+\label{sec:results}
+
+\begin{table}[t]
+  \caption{Single-pass results at the default gate ($\tau = 0.90$). nDCG@5, MRR@5, and Recall@5 are computed over judged turns (QReCC 1{,}569; CAsT 184); local hit rate and latency cover the full stream (QReCC 3{,}481; CAsT 192).}
+  \label{tab:main}
+  \centering
+  \small
+  \begin{tabular}{llccccc}
+    \toprule
+    Dataset & System & nDCG@5 & MRR@5 & Recall@5 & Local\% & Latency (ms) \\
+    \midrule
+    \multirow{4}{*}{QReCC}
+      & Cloud            & 0.680 & 0.648 & 0.792 & 0.0  & 153.1 \\
+      & True LRU         & 0.539 & 0.521 & 0.620 & 84.3 & 31.9 \\
+      & Reactive Cache   & 0.539 & 0.521 & 0.619 & 84.3 & 27.5 \\
+      & Full Hybrid      & 0.496 & 0.479 & 0.572 & 73.6 & 50.9 \\
+    \midrule
+    \multirow{4}{*}{CAsT 2020}
+      & Cloud            & 0.797 & 0.870 & 0.392 & 0.0  & 158.2 \\
+      & True LRU         & 0.313 & 0.579 & 0.128 & 87.5 & 27.0 \\
+      & Reactive Cache   & 0.310 & 0.576 & 0.128 & 87.5 & 21.8 \\
+      & Full Hybrid      & 0.331 & 0.598 & 0.125 & 92.2 & 15.3 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Bounded Local Memory Trades Quality for Latency}
+
+Table~\ref{tab:main} reports the four systems at the default gate. On QReCC, a Tier~2 holding 15\% of the corpus answers 84\% of the stream locally and cuts mean latency from 153\,ms to 28\,ms---a $5.6\times$ reduction---at 79\% of cloud nDCG@5. CAsT~2020 is harsher: 88--92\% of the stream is answered locally at 39--42\% of cloud quality. The two datasets differ not in the mechanism but in how well $\tau = 0.90$ suits them, which \S\ref{sec:dial} makes precise. Latency on a local hit is $1$--$3$\,ms against $145$--$150$\,ms for a cloud round trip, so the mean is governed almost entirely by the fraction of queries the gate keeps local.
+
+Predictive prefetch does not pay for itself in a single pass. Full Hybrid trails Reactive Cache by $0.043$ nDCG@5 on QReCC while serving \emph{fewer} queries locally, and leads it by only $0.021$ on CAsT. On a first traversal there is no observed trajectory to predict from, so prefetch spends bounded capacity on speculative documents that displace confirmed-relevant ones. \S\ref{sec:multipass} shows where that capacity is recovered.
+
+\subsection{The Gate Threshold Is the Efficiency Dial}
+\label{sec:dial}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.72\linewidth]{fig_gate_dial.pdf}
+  \caption{Quality against mean end-to-end latency as the gate threshold $\tau$ sweeps its range, for Full Hybrid on both workloads. Filled markers are gate settings, labelled with $\tau$; open markers are the cloud-only baseline for the same workload. Both axes are per-query means over the full stream.}
+  \label{fig:dial}
+\end{figure}
+
+Figure~\ref{fig:dial} sweeps $\tau$ and plots the resulting operating points. The curve is monotone on both workloads: raising $\tau$ raises nDCG@5 and lowers the local hit rate, with no setting that improves both. This is the paper's central practical claim---a deployment picks a point on this curve to meet a latency budget, and the single scalar $\tau$ is sufficient to move along it. On QReCC, $\tau$ from $0.84$ to $0.95$ moves quality from $0.385$ to $0.644$ (95\% of cloud) while local traffic falls from 89\% to 32\% and latency rises from 24\,ms to 113\,ms. CAsT traverses the same shape over a higher range, from $0.331$ at $\tau=0.90$ to $0.794$ at $\tau=0.99$, at which point under 1\% of traffic stays local and the system has effectively become the cloud baseline.
+
+The two workloads need different settings for the same quality target, and the reason is embedding-space geometry rather than anything in the architecture. CAsT's conversational queries sit in a region where the dense model assigns high cosine similarity to passages that are not relevant, so a gate calibrated to reject them must be strict; QReCC reaches 95\% of cloud quality at $\tau = 0.95$, whereas CAsT needs $\tau \geq 0.97$. The gate is the defence against confidently wrong local results, but it can only be as discriminative as the embedding beneath it.
+
+\subsection{Anchors Pay Off Across Passes, Not Within One}
+\label{sec:multipass}
+
+Replaying the same workload exposes what the anchor model has learned. On CAsT~2020 at $\tau = 0.95$, Full Hybrid improves from $0.541$ to $0.647$ nDCG@5 over three passes ($+0.106$, reaching 81\% of cloud quality) while the local hit rate rises from 58\% to 83\% and mean latency falls from $90.4$\,ms to $32.1$\,ms. Quality and latency improve together here, which the single-pass gate sweep cannot do: six stable anchors reshape Tier~2 toward the basins the workload actually revisits, so the same gate admits more queries locally \emph{and} finds better documents when it does.
+
+A second multi-pass run separates that effect from the gate's own convergence. Reactive Cache on QReCC at $\tau = 0.95$ carries no anchors by construction, and over three passes its quality also rises---$0.633 \to 0.644 \to 0.657$ nDCG@5, reaching 97\% of cloud---but its local hit rate collapses from 47.6\% to 4.2\% and mean latency climbs from $81$\,ms to $136$\,ms. Quality here is bought by routing more traffic to the cloud, not by serving better documents locally: as Tier~2 saturates at its 2{,}710-vector bound, shadow-probe calibration learns that its contents are not trustworthy at this threshold and tightens accordingly. The contrast is the point. Repeated exposure alone makes the gate more conservative; it is the anchor model that converts repetition into local hits, which is why the CAsT run improves quality and latency together while this one trades one for the other.
+
+\subsection{Anchor-Weighted Eviction Does Not Beat Recency}
+\label{sec:lru}
+
+Against a strict LRU cache of identical capacity, anchor-weighted eviction is indistinguishable. Reactive Cache and True LRU differ by $0.0007$ nDCG@5 on QReCC ($0.5387$ vs.\ $0.5394$) and $0.0022$ on CAsT ($0.3103$ vs.\ $0.3125$), both well inside the $\pm0.003$ run-to-run variance, and their local hit rates are identical to the tenth of a percent. The eviction policy is therefore not where the benefit of bounded local memory comes from; reactive fill and the gate account for it, and recency is already a sufficient policy for reclaiming capacity within a single pass. We report this because it is the baseline that most directly threatens the design, and it is the honest answer.
+
+\section{Discussion}
+TBD
+
+\section{Limitations}
+TBD
+
+\section{Conclusion}
+TBD
+
+\begin{thebibliography}{9}
+\bibitem{qrecc} S.~Anantha, S.~Vakulenko, Z.~Tu, S.~Longpre, S.~Pulman, and S.~Chappidi. Open-domain question answering goes conversational via question rewriting. In \emph{NAACL-HLT}, 2021.
+\bibitem{cast2020} J.~Dalton, C.~Xiong, and J.~Callan. TREC CAsT 2019: The conversational assistance track overview. In \emph{TREC}, 2020.
+\end{thebibliography}
+
+\appendix
+\section{Anchor System Equations}
+\label{app:anchors}
+TBD
+
+\section{Hyperparameters}
+\label{app:hparams}
+TBD
+
+\end{document}

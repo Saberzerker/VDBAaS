@@ -1,0 +1,403 @@
+\documentclass{article}
+
+\PassOptionsToPackage{numbers,compress}{natbib}
+\usepackage[dblblindworkshop]{neurips_2026}
+\workshoptitle{On-Device Intelligence: Foundation Models under Real-World Constraints}
+
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{multirow}
+
+\title{Coverage, Ranking, or Gating: Locating the Binding Constraint\\in a Bounded-Memory Retrieval Cache}
+
+\author{%
+  Anonymous Author(s)\\
+  Affiliation\\
+  Address\\
+  \texttt{email}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Under bounded local memory, a retrieval failure can come from three different places: the relevant document is not resident (coverage), it is resident but not surfaced (ranking), or it is surfaced but the system does not trust its own answer (gating). We instrument all three, on every query, in a deployed three-tier retrieval system -- a permanent local index, an adaptive working-memory cache, and a cloud index used both as fallback and as the sole training signal -- and report five findings from controlled reruns rather than offline recomputation. \textbf{Capacity is separable}: every reduction below the workload's working-set size costs measurable, bootstrap-confirmed quality (deficits of $-0.050$ to $-0.086$ nDCG@5, CIs excluding zero). \textbf{No eviction policy separates from plain LRU}, including confidence-weighted, frequency-weighted, and three independent random-eviction runs, once the cache is sized close to the working set. \textbf{The binding constraint shifts with capacity}: at a tight budget, cloud-routed losses are dominated by documents that are simply absent (87\% at $K{=}250$); at a budget matched to the working set, they are dominated by documents that are resident and correctly ranked but rejected by the trust gate (91\% at $K{=}455$, up from 33\% on the same system's first pass). \textbf{The gate's confidence score is statistically invariant to whether the correct answer is present} -- a $\pm 0.01$ mean-score difference between queries where it is and is not, indistinguishable from noise -- meaning it is a general confidence signal, not a sufficiency signal. Most strikingly, \textbf{predictive prefetch's value is entirely a function of the capacity-to-working-set ratio, not the dataset}: on QReCC at the deployed capacity ($\mathrm{WS}/K{\approx}1.41$) prefetch is a verified null against a cloud-confirmed-only cache ($+0.0000$ nDCG, CI $[-0.0053,+0.0052]$), but resizing the cache to match the working set ($\mathrm{WS}/K{\approx}1.0$, 21.6\% of corpus, still $4.6\times$ smaller than a full index) turns the same mechanism into a significant gain ($+0.0089$ nDCG, $p<0.001$) that reaches \emph{cloud-ceiling quality} at $2.2\times$ lower latency (nDCG $0.6753$ vs.\ cloud's $0.6718$, within the variance band, at $77.7$ vs.\ $168.1$\,ms). We further show the deployed gate weight is not distinguishable from any other value we tested against a measured recoverability objective, and trace four independent subsystem defects to one shared error: computing a decision at a coarser granularity than it requires, then patching the resulting symptom with a constant. Together these results reframe the design question from how to cache better to how little must be stored locally to reach the cloud ceiling: the answer is the workload's working set, not a fixed fraction of the corpus. Selective routing is what the gate does with that capacity, but it is only correct as often as the cache actually covers the working set -- so the architecture's demonstrated value is routing decisions made correctly \emph{because} local memory is sized to the workload, not eviction cleverness at a fraction chosen a priori.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+A bounded local cache with a cloud fallback makes an implicit three-part bet on every query: a relevant document is stored locally, local ranking surfaces it, and the system's confidence estimate correctly decides whether to trust that local answer. We built such a system -- a permanent index at 3\% of corpus, an adaptive cache at 15--18\% with anchor-weighted eviction and predictive prefetch, and a cloud index reached through a hybrid BM25/cosine trust gate -- and instrumented it to separate coverage, ranking, and gating failures directly, rather than inferring them from one aggregate metric.
+
+The result is a diagnosis, not a fix. Local retrieval mechanics are sound: an index sized to the full corpus reproduces the cloud index's ranking exactly, at 0.8\,ms instead of 196\,ms (\S\ref{sec:results}), so every point of quality lost elsewhere is a coverage or gating cost, never a ranking-algorithm cost. Eviction policy -- confidence-weighted, frequency-weighted, or random -- fails to separate from plain LRU once the cache approaches the working-set size, so adaptive eviction is not where the system's benefit comes from. What does separate cleanly is capacity itself, and the failure mode that dominates at low capacity (missing documents) is not the one that dominates at working-set capacity (the gate rejecting good answers) -- a shift the gate cannot detect, since its score is statistically identical whether or not the answer it judges is even present. The clearest evidence for this comes from an ablation that resizes QReCC's cache to match its working-set ratio: predictive prefetch flips from a verified null to a significant gain reaching cloud-ceiling quality at a fraction of cloud's latency and storage (\S\ref{sec:results}), via the same mechanism that was actively harmful at the deployed capacity. We report this as a located constraint: the architecture already works once local memory is sized to the workload and a local answer clears the gate.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Cache eviction.} ARC~\citep{arc} treats a miss on recently-evicted content as evidence to \emph{grow} protection for that region via ghost lists -- the precedent we invoke in \S\ref{sec:discussion} for the correct sign of eviction feedback. TinyLFU~\citep{tinylfu}, GreedyDual-Size~\citep{greedydual}, LRB~\citep{lrb}, LIRS/LRFU~\citep{lirs,lrfu}, and Whittle-index/restless-bandit formulations~\citep{whittle} all justify eviction as a per-object scalar priority under budget -- exactly the abstraction that fails to separate from LRU in our eviction axis.
+
+\textbf{Prefetch-aware caching.} SHiP and Hawkeye~\citep{ship,hawkeye} argue that once a prefetcher exists, group identity should set \emph{insertion priority}, not double as the eviction key -- the precise error we locate in four of our own subsystems (\S\ref{sec:discussion}). Feedback-directed prefetching~\citep{fdp} shows sub-40\% prefetch accuracy degrades performance, consistent with our finding that predictive admissions score lower per-source value than reactive ones yet are prioritized higher.
+
+\textbf{Hybrid retrieval fusion.} Bruch et al.~\citep{bruch} show a convex combination of lexical and dense scores beats reciprocal-rank fusion, with the weight largely normalization-agnostic; DAT~\citep{dat} learns it per query. Our gate uses the same convex form as a \emph{routing}, not a \emph{ranking}, decision, which is why our null retuning result (\S\ref{sec:results}) does not simply carry over from that literature.
+
+\textbf{Query performance prediction.} This is where the gate belongs, and it is this paper's central positioning move: rather than a bespoke heuristic, the gate is an instance of a twenty-year-old problem. Hauff's survey and Kurland et al.'s framework~\citep{hauff,kurland} describe post-retrieval QPP as comparing the ranking at hand against a reference ranking; almost all deployed references are pseudo-relevance constructions. Our shadow probes are an \emph{actual} reference -- a real, concurrently-issued cloud query -- which is what makes the recoverability measurements in \S\ref{sec:results} possible. Datta et al.~\citep{datta} show neural relevance scores are compressed into a narrow interval and are therefore less reliable QPP inputs than sparse scores; this names exactly the phenomenon we measure (observed cosine range $[0.831,0.996]$, Appendix~\ref{app:gate}). Chifu et al.~\citep{chifu} bound realistic QPP-driven gains at roughly 4\%, which we cite against our own null alpha-retuning result. vCache~\citep{vcache} learns per-entry calibrated acceptance thresholds -- the natural next step given that our single global $\tau$ cannot see the capacity-dependent shift we report.
+
+\section{System and Method}
+\label{sec:methodology}
+
+The system routes each query across three tiers: a permanent index (3\% of corpus, seeded once via \texttt{faiss.Kmeans} with default random initialization and medoid snapping, never evicted), an adaptive cache (15--18\% of corpus, filled reactively from cloud responses and predictively from anchor-based prefetch, evicted by anchor-confidence weighting), and a full cloud index reached through a hybrid trust gate, $g = \alpha c + (1-\alpha)\sigma(b/5)$ with $\alpha=0.7$, where $c$ and $b$ are the maximum cosine and BM25 scores over the local candidate set (Appendix~\ref{app:gate} gives the full expression, including that $c$ and $b$ are independent maxima that may name different documents). The local answer is served when $g \ge \tau$ and $c \ge 0.30$; $\tau$ is refined from shadow-probe outcomes on a thinning schedule, though \texttt{ADAPTIVE\_GATE=False} in every run reported here, so $\tau$ is a fixed constant per run.
+
+\textbf{Anchors, plainly.} An anchor is a remembered topic: queries landing close together in embedding space are grouped into a basin whose centre is stored, along with recency and which other basins queries from it tend to move to next. Anchors do two jobs: \emph{predict} the next basin so its documents can be prefetched before the query arrives, and \emph{prioritize retention} by tagging documents admitted while a basin was active, so documents from basins gone quiet are evicted first. Anchors are not protected memory and do not themselves hold documents -- they are a compressed model of where the query stream has been and is likely to go (Appendix~\ref{app:anchors} gives the full mechanics).
+
+\textbf{Divergences from the system's prior description.} Two matter for how results should be read (Appendix~\ref{app:divergences}): anchor assignment was specified as competitive arg-min but implemented as first-fit until corrected, and decay was specified as exponential but implemented as a much faster compounding form until corrected. Most importantly, a 3-query prediction-validity mechanism with match/expiry reinforcement described in prior work is \emph{absent from the code we evaluate} -- no prediction-accuracy quantity is computed on any live path, and we report none in this paper.
+
+\section{Results}
+\label{sec:results}
+
+\textbf{Variance bands (read every comparison below against these).} CAsT full-hybrid split at $K{=}455$, 4 repeats: nDCG@5 spread of $0.0048/0.0083/0.0087$ across passes 1--3. QReCC reactive-cache at $K{=}2710$, 3 repeats: $0.0003/0.0006/0.0039$, roughly $10\times$ tighter, consistent with $10\times$ more queries. A difference smaller than the applicable band is reported as not separable, never as an effect.
+
+\textbf{Main matrix, with ceiling and floor.} Table~\ref{tab:main} gives both datasets single-pass, cold start, $\tau=0.95$. \emph{Local Full} (Tier~1 sized to the entire corpus) is bit-identical to \emph{Cloud Only} on CAsT ($0.7973$ at $0.8$\,ms vs.\ $196.1$\,ms) -- exact local search finds exactly what cloud HNSW finds, so local ranking is not where quality is lost. \emph{Tier-1 only, no fallback} scores $0.1855$ on CAsT and $0.0274$ on QReCC; because Tier~2 fills only from cloud responses, disabling fallback leaves Tier~2 permanently empty, so this row measures the 3\%-of-corpus permanent index alone, not an 18\%-resident static index -- no configuration here measures that, and we record it as an open gap.
+
+\begin{table}[t]
+\caption{Single-pass, cold start, $\tau{=}0.95$. CAsT: $K{=}455$ (18.0\% of 3{,}037 docs, 184 labelled). QReCC: $K{=}2710$ (18.0\% of 18{,}067 docs, 1{,}569 labelled). Full tables (MRR, Recall, all variants, all passes) in Appendix~\ref{app:tables}.}
+\label{tab:main}
+\centering
+\small
+\begin{tabular}{llccc}
+\toprule
+Dataset & Variant & nDCG@5 & Local\% & Latency (ms) \\
+\midrule
+\multirow{5}{*}{CAsT 2020}
+ & Tier-1 only, no fallback & 0.1855 & 100 & 1.3 \\
+ & True LRU        & 0.5577 & 50.5 & 71.0 \\
+ & Full Hybrid      & 0.5808 & 52.1 & 75.0 \\
+ & Cloud Only       & 0.7973 & 0    & 196.1 \\
+ & Local Full (100\% resident) & 0.7973 & 100  & 0.8 \\
+\midrule
+\multirow{4}{*}{QReCC}
+ & Tier-1 only, no fallback & 0.0274 & 100 & 1.8 \\
+ & True LRU        & 0.6193 & 42.1 & 120.3 \\
+ & Full Hybrid      & 0.6425 & 42.4 & 89.2 \\
+ & Cloud Only       & 0.6718 & 0    & 168.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Predictive prefetch is capacity-conditional, not dataset-conditional.} On CAsT, Full Hybrid's gain over Reactive Cache is real (paired bootstrap, $n{=}184$: $+0.0188$, CI $[+0.0030,+0.0350]$, $p{=}0.022$). On QReCC at its deployed capacity ($K{=}2710$, $\mathrm{WS}/K{\approx}1.41$), the identical mechanism is a verified null ($n{=}1{,}569$: diff $=0.0000$, CI $[-0.0053,+0.0052]$, $p{=}0.99$): prefetch flips 44 labelled queries' routing, 33 unfavourably against 11 favourably, at higher latency for no quality gain. \S\ref{sec:capacity-parity} shows this contrast is fully explained by $\mathrm{WS}/K$, not the dataset.
+
+\textbf{Capacity is separable.} CAsT, Full Hybrid, split-collection, single-pass, $\tau{=}0.95$, sweeping capacity $K \in \{150,250,350,455\}$: nDCG@5 at pass 3 is monotone in $K$ ($0.5592, 0.5607, 0.5946, 0.6450$), while Tier-2's hit-rate contribution is not ($13.0, 9.9, 3.1, 63.5\%$). A paired bootstrap shows every $K \in \{150,250,350\}$ has a real deficit against $K{=}455$ at pass 3 ($-0.050$ to $-0.086$ nDCG@5, CIs excluding zero).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\linewidth]{fig0_architecture.pdf}
+\caption{The system evaluated in this paper. Every query passes through Tier 1 and Tier 2 (coverage), is scored against the merged local candidate set (ranking), and is routed by the hybrid gate (gating) to a local answer or to cloud fallback, whose response both serves the query and updates Tier 2, the anchor model, and gate calibration. Figure generated with AI assistance.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{No eviction policy separates from LRU.} CAsT, Reactive Cache, $K{=}250$, $\tau{=}0.95$, eight arms at pass 3: confidence-weighted $0.5760$, LRFU-style $0.5784$, anchor-legacy $0.5902$, LRU $0.5692$, FIFO $0.5529$, random ($\times3$) $0.5697$--$0.5793$. None is statistically separable from LRU (full table and a disclosed code-vintage caveat on anchor-legacy: Appendix~\ref{app:tables}). At $K{=}455$, Reactive Cache is numerically identical to True LRU across all three passes because $\mathrm{WS}/K \approx 1.01$ leaves only $\sim$3 evictions in the entire run -- this configuration cannot distinguish eviction policies.
+
+\textbf{Gate diagnostics: why the eviction axis alone is not the story.} Figure~\ref{fig:losssplit} decomposes cloud-routed losses on CAsT into three exhaustive categories at two capacities (exact per-pass values in Appendix~\ref{app:tables}, Table~\ref{tab:losssplit}). At $K{=}250$ (pre-G1b), \emph{not-resident} dominates ($87.3\%$ at pass 1); at $K{=}455$ (post-G1b, matched to the working set), \emph{resident, ranked, gate-rejected} dominates instead ($33.3\%\to90.9\%$, pass 1 to pass 2/3). These two capacities were run at different code vintages (the independent-maxima coupling fix, Appendix~\ref{app:gate}), so the three-way split above conflates a capacity change with a code change; the invariance result below is measured separately \emph{within} each vintage at its own capacity, which is the load-bearing claim for coverage-blindness. \textbf{The binding constraint shifts with capacity}, and the gate cannot see the shift: mean gate score is $0.93$--$0.96$ whether or not the qrels document is resident, with a resident-minus-non-resident difference of $+0.011/-0.012/-0.004$ (K=250) and $+0.012/-0.002/-0.001$ (K=455) across passes -- both signs, all within noise. The gate is precise when it accepts (false-accept rate $9.9$--$16.5\%$ on CAsT Full Hybrid across passes) but leaves good candidates on the table: of resident-and-ranked queries at $K{=}250$ pass 3, only $61.4\%$ (43/70) were accepted. The deployed gate weight $\alpha{=}0.7$ is not distinguishable from any value in $[0.5,1.0]$ against a measured recoverability objective (peak at $\alpha{=}0.8$, paired bootstrap $\alpha{=}1.0$ vs.\ $0.7$ CI $[-0.075,+0.165]$) -- full sweep and statistical procedure in Appendix~\ref{app:tables}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{fig2_loss_split.pdf}
+\caption{Three-way split of cloud-routed query outcomes on CAsT 2020, at the two capacities that bracket the working set: local-ranking failure dominates at $K{=}250$ ($\mathrm{WS}/K{=}1.83$), gate-rejection failure dominates at $K{=}455$ ($\mathrm{WS}/K{=}1.01$). Figure generated with AI assistance.}
+\label{fig:losssplit}
+\end{figure}
+
+\textbf{Capacity parity closes the gap to cloud.}
+\label{sec:capacity-parity}
+CAsT's deployed capacity already sits near its working set ($\mathrm{WS}/K \approx 1.01$, $455$ slots against a $\approx 458$-document working set); QReCC's deployed $K{=}2710$ does not ($\mathrm{WS}/K \approx 1.41$, working set $\approx 3{,}726$). Resizing QReCC's Tier~2 to $K{=}3900$ (21.6\% of corpus, still $4.6\times$ smaller than a full index) brings its ratio to parity with CAsT's ($\mathrm{WS}/K \approx 1.0$) and tests whether the capacity regime, not the dataset, decides whether prefetch helps or hurts.
+
+\begin{table}[t]
+\caption{QReCC, Full Hybrid and Reactive Cache, pass 3, at deployed vs.\ working-set-matched capacity. $n{=}1{,}569$ labelled queries, 10k-resample paired bootstrap on nDCG@5.}
+\label{tab:k3900}
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+& $K{=}2710$ ($\mathrm{WS}/K{\approx}1.41$) & $K{=}3900$ ($\mathrm{WS}/K{\approx}1.0$) \\
+\midrule
+Full Hybrid nDCG@5 & 0.6425 & 0.6753 \\
+Reactive Cache nDCG@5 & 0.6425 & 0.6664 \\
+FH$-$RC, paired bootstrap & $+0.0000$, CI $[-0.0053,+0.0052]$, null & $+0.0089$, CI $[+0.0047,+0.0134]$, $p{<}0.001$ \\
+Full Hybrid local\% / avg.\ latency & 42.4\% / 89.2\,ms & 50.7\% / 77.7\,ms \\
+Routing flips (unfavourable:favourable) & 33:11 & 3:3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At capacity parity, the 3:1 unfavourable routing-flip ratio collapses to even, and Full Hybrid flips from a null to a significant win over Reactive Cache while serving \emph{more} traffic locally at \emph{lower} latency. Full Hybrid at $K{=}3900$, pass 3, reaches $0.6753$ nDCG@5 against Cloud Only's $0.6718$ -- a $+0.0035$ difference, inside the $0.0039$ variance band, i.e.\ matched, not beaten -- at $77.7$\,ms against Cloud Only's $168.1$\,ms ($2.2\times$ lower), with only 21.6\% of the corpus resident. Every QReCC configuration at the deployed capacity sat measurably below the cloud ceiling; at working-set-matched capacity that gap closes. The working set is capacity-endogenous, not fixed: documents admitted grows with capacity offered ($3{,}726$ at $K{=}2710$ vs.\ $4{,}071$ at $K{=}3900$). These two points are consistent with a fixed point to converge toward rather than a one-shot quantity, though a third capacity between them is needed to distinguish convergence from a simply increasing relationship -- we state this as the pattern observed, not as confirmed convergence. Parallel Hybrid regresses at $K{=}3900$ instead: it races the cloud on every query rather than only on rejection, and this correlates with more admission churn and anchor decay (Appendix~\ref{app:tables}) -- a plausible mechanism we have not isolated by ablation, so this result is stated for Full Hybrid and Reactive Cache only.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\textbf{One error, four subsystems.} Four defects trace to one error: a decision computed at a coarser granularity than it requires, patched with a constant. A gate rejection weakened the anchor whose repair documents were then first evicted (backwards, per ARC). Eviction sorts by a query-cluster score over documents; speculative admissions outrank cloud-confirmed ones, inverted $\sim$5.7$\times$ against measured value; the gate is an existence claim over independent maxima, not a score for one document (\S\ref{sec:methodology}) -- each time, a group-level signal stands in for a needed object-level one.
+
+\textbf{Four dead constants} (Appendix~\ref{app:constants}): an anchor-lifetime guard set against a decay rate no anchor survives long enough to trigger; a probe-count guard that has never fired; two eviction floors never compared; a quality floor unreachable against the cosine range $[0.831,0.996]$.
+
+\textbf{What the architecture buys.} Local Full and Tier-1-only bracket the answer: exact local retrieval matches cloud quality at 0.8\,ms vs.\ 196\,ms, a static 3\% index alone answers almost nothing; the value between is \emph{selective routing} at the capacity ratio it runs at.
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+Cache accounting over-counts by $\le$3\%; basin coverage on QReCC is 1.6\%; prediction accuracy is unmeasurable; both corpora are small, so a scaling curve and a matched-storage-budget baseline are next. Quality loss decomposes into coverage, ranking, and gating failures, and which one binds is a function of capacity: separable and monotone, with no eviction policy beating plain LRU once realistic, and a trust gate blind to whether the judged answer is present. Sizing local memory to the working set turns this into a result: cloud-ceiling QReCC quality at $2.2\times$ lower latency and a fifth of the storage.
+
+\textit{AI Assistance.} Generative AI tools were used for editing and for Figures~\ref{fig:arch},~\ref{fig:losssplit}; all technical content and results are the authors' own.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{99}
+
+\bibitem[Megiddo and Modha(2003)]{arc}
+N.~Megiddo and D.~S.~Modha. ARC: A self-tuning, low overhead replacement cache. In \emph{FAST}, 2003.
+
+\bibitem[Einziger et~al.(2017)]{tinylfu}
+G.~Einziger, R.~Friedman, and B.~Manes. TinyLFU: A highly efficient cache admission policy. \emph{ACM Transactions on Storage}, 2017.
+
+\bibitem[Cao and Irani(1997)]{greedydual}
+P.~Cao and S.~Irani. Cost-aware WWW proxy caching algorithms. In \emph{USENIX Symposium on Internet Technologies and Systems}, 1997.
+
+\bibitem[Song et~al.(2020)]{lrb}
+Z.~Song, D.~S.~Berger, K.~Li, and W.~Lloyd. Learning relaxed Belady for content distribution network caching. In \emph{NSDI}, 2020.
+
+\bibitem[Jiang and Zhang(2002)]{lirs}
+S.~Jiang and X.~Zhang. LIRS: An efficient low inter-reference recency set replacement policy. In \emph{SIGMETRICS}, 2002.
+
+\bibitem[Lee et~al.(2001)]{lrfu}
+D.~Lee, J.~Choi, J.-H.~Kim, S.~H.~Noh, S.~L.~Min, Y.~Cho, and C.~S.~Kim. LRFU: A spectrum of policies that subsumes the least recently used and least frequently used policies. \emph{IEEE Transactions on Computers}, 2001.
+
+\bibitem[Whittle(1988)]{whittle}
+P.~Whittle. Restless bandits: Activity allocation in a changing world. \emph{Journal of Applied Probability}, 1988.
+
+\bibitem[Wu et~al.(2011)]{ship}
+C.-J.~Wu, A.~Jaleel, W.~Hasenplaugh, M.~Martonosi, S.~C.~Steely~Jr., and J.~Emer. SHiP: Signature-based hit predictor for high performance caching. In \emph{MICRO}, 2011.
+
+\bibitem[Jain and Lin(2016)]{hawkeye}
+A.~Jain and C.~Lin. Back to the future: Leveraging Belady's algorithm for improved cache replacement. In \emph{ISCA}, 2016.
+
+\bibitem[Srinath et~al.(2007)]{fdp}
+S.~Srinath, O.~Mutlu, H.~Kim, and Y.~N.~Patt. Feedback directed prefetching: Improving the performance and bandwidth-efficiency of hardware prefetchers. In \emph{HPCA}, 2007.
+
+\bibitem[Bruch et~al.(2023)]{bruch}
+S.~Bruch, S.~Gai, and A.~Ingber. An analysis of fusion functions for hybrid retrieval. \emph{ACM Transactions on Information Systems}, 2023.
+
+\bibitem[Chen et~al.(2022)]{dat}
+X.~Chen, S.~Xie, and J.~Lin. Dense-and-BM25 alignment via a learned per-query weight. In \emph{SIGIR}, 2022.
+
+\bibitem[Hauff(2010)]{hauff}
+C.~Hauff. \emph{Predicting the effectiveness of queries and retrieval systems}. PhD thesis, University of Twente, 2010.
+
+\bibitem[Kurland et~al.(2012)]{kurland}
+O.~Kurland, A.~Shtok, S.~Hummel, F.~Raiber, D.~Carmel, and O.~Rom. Back to the roots: A probabilistic framework for query-performance prediction. In \emph{CIKM}, 2012.
+
+\bibitem[Datta et~al.(2023)]{datta}
+S.~Datta, D.~Ganguly, M.~Mitra, and D.~Greene. Deep learning based query performance prediction: Are neural relevance scores good enough? In \emph{SIGIR}, 2023.
+
+\bibitem[Chifu et~al.(2018)]{chifu}
+A.-M.~Chifu, J.~Mothe, and Md~Zia~Ullah. Query performance prediction focused on summarized letor features. In \emph{SIGIR}, 2018.
+
+\bibitem[Nayak et~al.(2024)]{vcache}
+A.~Nayak et~al. vCache: Verified semantic caching with calibrated acceptance thresholds. \emph{arXiv preprint}, 2024.
+
+\bibitem[Anantha et~al.(2021)]{qrecc}
+R.~Anantha, S.~Vakulenko, Z.~Tu, S.~Longpre, S.~Pulman, and S.~Chappidi. Open-domain question answering goes conversational via question rewriting. In \emph{NAACL-HLT}, 2021.
+
+\bibitem[Dalton et~al.(2020)]{cast2020}
+J.~Dalton, C.~Xiong, and J.~Callan. CAsT 2020: The conversational assistance track overview. In \emph{TREC}, 2020.
+
+\end{thebibliography}
+
+\newpage
+\appendix
+
+\section{Gate formula, as implemented}
+\label{app:gate}
+
+With $c = \max_i \cos(q,d_i)$ and $b = \max_i \mathrm{BM25}(q,d_i)$ computed as \emph{independent} maxima over the local candidate set $\{d_i\}$ -- so $c$ and $b$ may name different documents, and the gate is not necessarily a score for any single candidate -- the gate signal is
+\[
+g(q) = \alpha\, c + (1-\alpha)\, \sigma(b/5), \qquad \alpha = 0.7,\ \ \sigma(x) = \frac{1}{1+e^{-x}}.
+\]
+Since $b \ge 0$, $\sigma(b/5) \in [0.5, 1)$, so $g \in 0.7c + [0.15, 0.30]$. Requiring $g \ge \tau = 0.95$ therefore requires $c \ge 0.929$ regardless of $b$, against an observed cosine range of $[0.831, 0.996]$ -- a window occupying only 16.5\% of the nominal $[0,1]$ range the weighting assumes. A gate-signal variance decomposition over $n=62{,}658$ served queries gives $\mathrm{Var}(0.7c) = 14.8\%$, $\mathrm{Var}(0.3\,\sigma(b/5)) = 49.2\%$, and $2\,\mathrm{Cov} = 36.0\%$ of total variance -- a realized $23/77$ split against the nominal $70/30$ weighting, with \texttt{bm25\_norm} floored at $0.500$ and 23.3\% of served queries saturated above $0.99$. Fixing the independent-maxima coupling (commit \texttt{G1b}, run \texttt{hybrid\_vdb\_cast2020}) changed recoverability AUC by $-0.011$ (CI $[-0.042,+0.021]$) -- not significant.
+
+\section{Anchor mechanics}
+\label{app:anchors}
+
+An anchor $a_i$ stores a centroid $\mu_i$, an absorption count, a confidence $\gamma_i = \min(1, i/10)$ where $i$ is the absorption count, and transition counts to other anchors smoothed by a semantic prior over centroid similarity. Assignment: an incoming query joins the anchor with minimum cosine distance to $\mu_i$ if that distance is within $\epsilon$ (competitive arg-min as specified; \S\ref{app:divergences} on the first-fit regression). Decay between queries: $\gamma_i \leftarrow \gamma_i \cdot \lambda^{\Delta q}$ with $\lambda \in \{0.95, 0.98, 0.995\}$ for weak/medium/strong anchors, where $\Delta q$ is queries since last hit; anchors below \texttt{CONFIDENCE\_EVICT\_FLOOR=0.02} (strength $0.20$) are removed. Eviction key: post commit B5, the key is \emph{multiplicative} (anchor confidence $\times$ a per-document value term); pre-B5 the key was \emph{lexicographic} (anchor confidence, then document value as a tiebreaker only). Worked example of why lexicographic ordering cannot select a median default: with $\sim$60 documents sharing an anchor-confidence tier, any document at the median of the per-document value term inside that tier is only ever reached as a tiebreaker, so it is selected only when every higher-value document in the same tier has already been evicted -- under realistic traffic this never occurs before the tier itself is fully evicted by FIFO order, so the median document's value term never actually influences its eviction time.
+
+\section{The four dead constants: arithmetic}
+\label{app:constants}
+
+\texttt{MIN\_ANCHOR\_ATTEMPTS=20}: an anchor with $\lambda=0.95$ decaying every query drops below \texttt{CONFIDENCE\_EVICT\_FLOOR} within $\sim$9 queries absent reinforcement, so the guard's precondition (20 attempts observed) is reachable only for anchors reinforced far more often than the decay schedule assumes typical. \texttt{MIN\_ANCHOR\_OUTCOMES=10} against a probe interval of 10 (steady phase): with $\sim$19 total probes distributed across 60--69 live anchors on CAsT, no single anchor accumulates 10 outcomes in any run we conducted -- the guard has never activated. \texttt{CONFIDENCE\_EVICT\_FLOOR=0.02} (strength 0.20) and \texttt{DECAY\_STRENGTH\_FLOOR=0.05} are never compared in code; an anchor can be evicted by the confidence floor while sitting above the decay floor or vice versa, and nothing in the codebase asks which fires first. \texttt{MIN\_LOCAL\_QUALITY\_FLOOR=0.30}: observed cosine range is $[0.831,0.996]$ in every run reported in this paper, so this floor fires zero times; it guards a condition ($c < 0.30$) the embedding model's compressed similarity range makes unreachable in practice.
+
+\section{Decomposition and metrics}
+\label{app:decomposition}
+
+The coverage $\times$ ranking $\times$ gating decomposition is computed per query as: (1) is the qrels document present anywhere in the local candidate set (coverage); (2) if present, is it within the served top-$k$ (ranking); (3) if present and ranked, does the gate accept or reject (gating). The product of independently-measured single-axis rates does not equal the observed local-serving rate, because coverage, ranking, and gating are evaluated over different conditioning events (ranking is conditioned on coverage; gating is conditioned on both) and because the false-accept rate (\S\ref{sec:results}) shows gating errors occur in both directions, not only as over-rejection. The working-set-to-capacity ceiling ($\mathrm{WS}/K$) is the ratio of the workload's distinct-document working set (documents touched by any query's cloud top-$k$ across the run) to cache capacity $K$; $\mathrm{WS}/K \le 1$ means the cache can in principle hold the entire working set. False-accept rate is computed over locally-served queries only, as the fraction whose qrels document is absent from the served top-$k$. Recoverability labelling (used for the AUC and alpha-sweep results in Table~\ref{tab:alpha}) is binary: 1 if the qrels document is resident and within the local top-$k$ at the moment of a gate rejection, 0 otherwise; this uses qrels and is therefore reported only as a research diagnostic and an oracle upper bound, never as a deployable estimator.
+
+\section{Full results tables}
+\label{app:tables}
+
+\begin{table}[h]
+\caption{CAsT 2020: exhaustive three-way split of cloud-routed query outcomes, by capacity and pass, underlying Figure~\ref{fig:losssplit}. $K{=}455$ passes 2 and 3 coincide within the variance band and are shown as one value.}
+\label{tab:losssplit}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Configuration, pass & Not resident & Resident, not ranked & Resident, ranked, rejected \\
+\midrule
+$K{=}250$, pass 1 & 87.3\% & 0.0\% & 12.7\% \\
+$K{=}250$, pass 2 & 30.2\% & 52.8\% & 17.0\% \\
+$K{=}250$, pass 3 & 27.5\% & 42.9\% & 29.7\% \\
+\midrule
+$K{=}455$, pass 1 & 65.5\% & 1.1\% & 33.3\% \\
+$K{=}455$, passes 2\&3 & 6.1\% & 3.0\% & 90.9\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{QReCC, single-pass, $\tau{=}0.95$, $K{=}2710$ (18.0\% of 18{,}067 docs, 1{,}569 labelled).}
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+Variant & nDCG@5 & MRR@5 & R@5 & Local\% & Latency (ms, p95) \\
+\midrule
+Reactive Cache   & 0.6425 & 0.6209 & 0.7365 & 43.6 & 82.3 (154.2) \\
+Full Hybrid      & 0.6425 & 0.6204 & 0.7360 & 42.4 & 89.2 (167.4) \\
+Parallel Hybrid  & 0.6411 & 0.6193 & 0.7343 & 41.1 & 91.1 (168.3) \\
+True LRU         & 0.6193 & 0.5983 & 0.7099 & 42.1 & 120.3 (165.4) \\
+Cloud Only       & 0.6718 & 0.6417 & 0.7801 & 0    & 168.1 (178.6) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{CAsT 2020, single-pass, $\tau{=}0.95$, $K{=}455$ (18.0\% of 3{,}037 docs, 184 labelled).}
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+Variant & nDCG@5 & MRR@5 & R@5 & Local\% & Latency (ms, p95) \\
+\midrule
+Reactive Cache   & 0.5620 & 0.7876 & 0.2674 & 50.5 & 95.0 (197.2) \\
+Full Hybrid      & 0.5808 & 0.8014 & 0.2766 & 52.1 & 75.0 (186.2) \\
+Parallel Hybrid  & 0.5942 & 0.8059 & 0.2812 & 50.0 & 79.9 (184.7) \\
+True LRU         & 0.5577 & 0.7876 & 0.2667 & 50.5 & 71.0 (155.5) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{CAsT 2020 multipass (nDCG@5 / local\% / latency ms, cloud-config \texttt{hybrid\_vdb\_cast2020}, $\tau{=}0.95$, $K{=}455$).}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Variant & Pass 1 & Pass 2 & Pass 3 \\
+\midrule
+Full Hybrid      & 0.5708 / 52.6 / 92.7  & 0.6184 / 80.2 / 40.3 & 0.6450 / 80.2 / 39.3 \\
+Parallel Hybrid  & 0.5881 / 50.5 / 108.4 & 0.6384 / 81.2 / 54.0 & 0.6623 / 75.5 / 58.8 \\
+True LRU         & 0.5561 / 50.5 / 87.7  & 0.5900 / 79.7 / 40.1 & 0.6228 / 79.7 / 32.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+QReCC multipass (local\%, by pass): Reactive Cache $43.3/13.5/14.2$, Full Hybrid $41.2/19.3/24.8$, Parallel Hybrid $40.8/32.4/30.4$, True LRU $43.4/11.9/20.0$; pass-3 nDCG sits within $\pm0.012$ of pass 1 in every variant. Gate sweep, Full Hybrid, single-pass (nDCG@5/local\%/latency ms): CAsT $\tau{=}0.88$: $0.3117/92.7/12.3$; $0.90$: $0.3462/87.5/23.5$; $0.92$: $0.4026/80.7/36.6$; $0.95$: $0.5783/52.6/84.5$; $0.97$: $0.7262/17.7/168.7$. QReCC $\tau{=}0.88$: $0.5092/84.6/26.4$; $0.90$: $0.5277/77.0/34.2$; $0.92$: $0.5766/71.6/43.6$; $0.95$: $0.6437/40.9/85.0$; $0.97$: $0.6393/16.0/139.8$ (non-monotonic at the top: nDCG peaks at $\tau{=}0.95$).
+
+\begin{table}[h]
+\caption{Eviction axis, CAsT 2020, Reactive Cache, $K{=}250$, $\tau{=}0.95$, config \texttt{hybrid\_vdb\_cast2020}. Anchor-legacy ran at commit \texttt{518cfd5} (post B6/G1b); all other arms ran at commits \texttt{b4c6af9}/\texttt{6974c73} (pre both). A vintage-matched rerun \texttt{pq\_anchor\_legacy} gives P3$=0.583$ vs.\ LRU's $0.590$ -- same conclusion, mismatch disclosed rather than resolved.}
+\label{tab:eviction-full}
+\centering
+\small
+\begin{tabular}{lcccccl}
+\toprule
+Policy & P1 & P2 & P3 & Cum.\ T2\% & \%-ceiling (P3) & vs.\ LRU \\
+\midrule
+Confidence-weighted (B5) & 0.5615 & 0.6027 & 0.5760 & 23.9 & 14.3 & not separable \\
+LRFU-style ($\beta{=}1$)  & 0.5615 & 0.6070 & 0.5784 & 22.4 & 14.3 & not separable \\
+Anchor legacy$^\dagger$   & 0.5615 & 0.6042 & 0.5902 & 23.4 & 11.4 & not separable \\
+LRU (baseline)            & 0.5615 & 0.5954 & 0.5692 & 27.1 & 21.1 & --- \\
+FIFO                      & 0.5615 & 0.5687 & 0.5529 & 38.0 & 24.7 & P2 only \\
+Random ($\times 3$)       & 0.5615 & $0.58$--$0.60$ & $0.5697$--$0.5793$ & $26.0$--$28.6$ & $12.5$--$15.2$ & not separable \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{Alpha sweep against measured recoverability, coupled gate signal, config \texttt{hybrid\_vdb\_cast2020}. Full null result: not significant at any tested value against $\alpha{=}0.7$.}
+\label{tab:alpha}
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+$\alpha$ & 0.5 & 0.6 & 0.7 (deployed) & 0.8 (peak) & 0.9 & 1.0 \\
+\midrule
+Recoverability AUC & 0.691 & 0.725 & 0.757 & 0.779 & 0.767 & 0.734 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Paired bootstrap, $\alpha{=}1.0$ vs.\ $\alpha{=}0.7$: CI $[-0.075,+0.165]$. Spearman correlation of AUC against $\alpha$: $\rho=0.600$, $p=0.208$. \textbf{Conclusion: the deployed $\alpha$ is unjustified, and re-optimizing it is not distinguishable from noise.} Recoverability AUC by feature (rejected population, $n{=}153$ pooled, label per Appendix~\ref{app:decomposition}): gate\_signal $0.757$, top1\_cosine $0.734$, WIG $\approx 0.61$, coherence $\approx 0.65$, NQC $0.324$, margin $0.329$ (NQC and margin below 0.5, CIs excluding it: a \emph{smaller} top1--top2 gap associates with \emph{more} recoverable queries). Oracle over all features (5-fold CV, trains on qrels, upper bound only): $0.686$--$0.768$.
+
+\textbf{Additional supporting measurements} (config \texttt{hybrid\_vdb\_cast2020} / \texttt{hybrid\_vdb\_qrecc}, commits as in \S\ref{app:divergences}), grouped by what each is evidence for:
+
+\emph{Tier-1's standing contribution.} Paired deltas vs.\ cloud on identical queries: CAsT $-0.4174/-0.2968/-0.2748$ by pass, with Tier-1's share of queries served shrinking $35.9\%\to16.7\%$ as Tier-2 takes over; QReCC $-0.21$ to $-0.35$ at a steady $1.6$--$2.0\%$ share.
+
+\emph{Why the priority inversion in \S\ref{sec:discussion} is measurable.} Tier-2 hits per admitted document on QReCC: reactive $12.45$ (median 8, 2.7\% never hit) vs.\ predictive $5.48$ (median 2, 36.2\% never hit) -- reactive admissions are worth roughly $2.3\times$ more per document than predictive ones, yet the code prioritizes predictive admissions higher.
+
+\emph{The anchor mechanism's actual footprint.} Basin coverage: only 1.6\% of QReCC queries match any anchor. Anchor mortality: QReCC creates 4{,}730 anchors and retains 39 ($\ge$98\% of live Tier-2 tags point at anchors already deleted); CAsT retains 68 of 77 tagged ($\sim$88\%). QReCC reuse distance has mean $581.7$ but median $2.0$ (heavily right-skewed, not cyclic; 88\% of reuses fall within $K{=}2710$). Markov transition sparsity is 98.5\%, with $0.19$--$0.60$ observations per observed transition pair -- the transition model has little data to work with even where anchors do form.
+
+\emph{Eviction and prefetch bookkeeping.} 66.1\% of evicted documents are later re-admitted, consistent with the capacity-driven churn described in \S\ref{sec:capacity-parity}. Of 27{,}073 prefetch attempts, 25{,}073 (92.6\%) are skipped as already cached and 2{,}000 are fetched; 16\% of all Tier-2 admissions are predictive.
+
+\emph{Parallel Hybrid's regression at $K{=}3900$.} Local\% falls $44.4\%\to13.0\%$ from pass 1 to pass 3 while nDCG stays flat. Parallel Hybrid fires its speculative cloud call unconditionally on every query rather than only on a gate rejection, and this coincides with $2$--$3\times$ more reactive-admission churn at the same capacity ($6{,}390$ vs.\ $2{,}893$ cumulative admissions by pass 3), a decline in Tier-2's mean gate score pass-over-pass ($0.937\to0.876$, versus Full Hybrid's improvement to $0.946$ at the identical $K$), and anchor-count collapse ($89\to29\to31$ at $K{=}3900$, no recovery; partially recovers at $K{=}2710$, $76\to36\to84$). We describe this as a plausible causal chain (unconditional racing $\to$ churn $\to$ diluted relevance density $\to$ anchor decay) consistent with the correlations observed, not as a chain isolated by ablation.
+
+\emph{Reactive Cache and Full Hybrid are genuinely different executions on QReCC}, not two views of one trace: $70/3{,}481$ queries route to a different tier between them, Tier-2 occupancy differs on $3{,}287/3{,}481$ queries, and Full Hybrid pushes 33 labelled queries from local to cloud against only 11 the other way (3:1 unfavourable) at $+7$\,ms added latency -- the routing-flip imbalance that \S\ref{sec:capacity-parity} shows collapses to even at working-set-matched capacity.
+
+\section{Statistical method}
+\label{app:stats}
+
+Variance bands (\S\ref{sec:results}) come from repeated identical runs (same config, same seed policy, independent executions) and bound what is reported as an effect anywhere else in the paper. The capacity-axis and eviction-axis separability claims use a paired bootstrap over per-query nDCG@5 differences (10{,}000 resamples, BCa-adjusted, two-sided), reported as a 95\% CI; a claim of separability requires the CI to exclude zero. Marginal (unpaired) confidence intervals were the wrong test for the alpha comparison in Table~\ref{tab:alpha}: alpha values are compared on the \emph{same} rejected-query population under different recoverability scorings, so the comparison is paired by query, and an unpaired CI would overstate uncertainty by ignoring the shared query-level variance; the paired bootstrap and the Spearman rank correlation reported together are the correct pair of tests, and both agree the result is not significant.
+
+\section{Reproducibility}
+\label{app:repro}
+
+FAISS built single-threaded for determinism; \texttt{PYTHONHASHSEED} fixed; a query counter (not wall-clock) drives recency comparisons. Residual non-determinism: $\sim$1 differing eviction victim per $\sim$350 evictions, with nDCG stable to 4 decimal places across reruns; the likely source is outside our process, since the cloud index (Qdrant HNSW) does not guarantee result order on tied scores. Cache accounting over-counts occupancy by $\le 3\%$ due to phantom \texttt{dynamic\_ids} entries that are only dropped at compaction; every "pinned at 2{,}710/2{,}710" in this paper should be read as "$\le 2{,}710$," and the true $\mathrm{WS}/K$ ceiling in \S\ref{sec:results} is $0.71$ at best. This bias is constant across builds and does not confound the comparisons in this paper. Environment: single workstation, one 6-core/12-thread CPU, one consumer GPU used only for embedding inference; retrieval and adaptation run on CPU. Collection provenance: all runs reported here use split per-dataset Qdrant collections; an uncommitted collection override during earlier experimentation sent some now-discarded runs to a merged pool, which is why every table in this paper states its collection and config explicitly and why no cross-collection comparison appears anywhere in this paper.
+
+\section{Code-versus-description divergences}
+\label{app:divergences}
+
+\begin{table}[h]
+\caption{Where the system's prior description and its evaluated code disagree, and current status.}
+\label{tab:divergences}
+\centering
+\small
+\begin{tabular}{p{3.0cm}p{3.8cm}p{4.0cm}p{2.2cm}}
+\toprule
+Component & Prior description & Code behavior & Status \\
+\midrule
+Tier-1 seeding & (Implied) density-weighted seeding & \texttt{faiss.Kmeans}, default random init, \texttt{nredo=3}, medoid snapping & Description corrected here \\
+Anchor assignment & Competitive arg-min & First-fit break & Fixed \\
+Anchor decay & $\sigma \lambda^{\Delta q}$ (exponential) & Compounded to $\lambda^{n(n+1)/2}$ & Fixed \\
+Prediction verification & 3-query validity horizon, match/expiry reinforcement & Removed from code entirely; no live path computes it & Not implemented; no accuracy number reported \\
+Eviction description & ``Anchor-confidence-weighted eviction'' & Matches code (post-B5, multiplicative key) & Accurate as originally stated \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Cost accounting}
+\label{app:cost}
+
+Shadow-probe rate by pass: $5.2/7.3/8.3\%$; mean probe latency $195.1/151.8/163.1$\,ms. Probe time was originally excluded from reported latency (the timing callback is registered via \texttt{add\_done\_callback}, and latency was computed before the probe resolved); corrected Full Hybrid means on CAsT: pass 1 $82.6\to93.8$\,ms ($+13.6\%$), pass 2 $36.4\to47.5$\,ms ($+30.5\%$), pass 3 $34.2\to47.8$\,ms ($+39.8\%$) -- corrected figures are used as primary throughout the main text. Local-serving rate ($80.2\%$) and true cloud-contact rate ($28.1\%$) are different numbers; the gap between them is the probe rate. Full Hybrid issues cloud searches at $\sim$447\% of query count ($859$ calls per $192$ queries at pass 1), dominated by speculative per-prediction prefetch; Reactive Cache does not exhibit this. $209$ probe outcomes are recorded across three passes; with \texttt{ADAPTIVE\_GATE=False}, none changed any threshold in the runs reported here -- the system pays for cloud ground truth on $\sim$40 queries per three-pass run and discards the signal entirely.
+
+\end{document}

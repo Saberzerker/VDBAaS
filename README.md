@@ -1,5 +1,7 @@
 # Bounded Hybrid Retrieval with Adaptive Working Memory
 
+**Versions.** `main` is the CLEF 2026 submission. Branch `odi-2026` holds the revised system and the manuscript *Spend Memory on the Model, Not the Cache* (`paper/`), including post-audit fixes and the working-set capacity results. Numbers in the two versions differ; `odi-2026` is current.
+
 Anonymous submission for double-blind review.
 
 ## Problem Statement

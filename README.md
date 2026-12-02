@@ -134,8 +134,8 @@ This creates a clean submission with only the core code, documentation, and one 
 
 ## Branches
 
-- **`main`** — All CLEF 2026 work (system, benchmarks, submission materials).
-- **`main-2`** — Changes from the ODI submission (ODI paper draft, NeurIPS-style figures and LaTeX, related benchmark/script updates). Branched from the work-in-progress anchor-decay and eviction fixes.
+- **`odi-2026`** — Current revised system and the ODI 2026 manuscript *Spend Memory on the Model, Not the Cache* (`paper/`), including post-audit fixes and working-set capacity results.
+- **`main`** — CLEF 2026 submission (CLEF paper PDFs in `paper/`).
 
 ## License
 
